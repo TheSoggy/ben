@@ -342,10 +342,12 @@ class BBABotBid:
         }       
 
 
+    _cc_cache = {}
+
     def __init__(self, our_system_file, their_system_file, position, hand, vuln, dealer, scoring_matchpoint, verbose):
 
         dll = BBABotBid.get_dll(verbose)  # Retrieve the loaded DLL classes through the singleton
-        EPBot = dll["EPBot"]
+        self._epbot_cls = dll["EPBot"]
         self.verbose = verbose
         # We just needed to Load the .NET assembly
         if position == None:  
@@ -357,55 +359,60 @@ class BBABotBid:
         self.our_system = -1
         self.their_system = -1
         self.vuln_nsew = vuln
+        self.vuln_wethey = [self.vuln_nsew[1], self.vuln_nsew[0]]
+        self.scoring_matchpoint = scoring_matchpoint
         assert len(hand) == 16, "Hand must have 13 cards and each suit delimited by ."
         self.hand_str = hand.split('.')
         self.hand_str.reverse()
         self.hash_integer = calculate_seed(hand)         
         self.rng = self.get_random_generator()
 
-        # Initialize 4 players
-        self.players = [EPBot() for _ in range(4)]
-        if self.verbose:
-            print(f"BBA Version (DLL): {self.players[0].version()}")
         self.dealer = dealer
         self.position = position
 
         self.our_conventions, self.their_conventions = self.load_ccs()
-        # Position is always N=0, E=1, S=2, W=3
-        # Set system types for each player
-        for position in range(4):
-            if position % 2 == 0:  # N (0) and S (2)
-                we = self.C_NS
-                they = self.C_WE
-                self.vuln_wethey = self.vuln_nsew
-            else:  # E (1) and W (3)
-                we = self.C_WE
-                they = self.C_NS
-                self.vuln_wethey = [self.vuln_nsew[1], self.vuln_nsew[0]]
 
-            # Set the system type for each player
-            self.players[position].set_system_type(we, int(self.our_system))
-            self.players[position].set_system_type(they, int(self.their_system))
-            if self.verbose:
-                # This is what we play
-                print(f"Our system: {self.our_system_file}")
-                print(f"Their system: {self.their_system_file}")
-                print("Our System   :", self.players[position].system_name(we))
-                print("Their System :", self.players[position].system_name(they))
+        # Lazily initialize only the active seat's EPBot (4x fewer native setups);
+        # bid_hand() initializes all 4 seats on demand.
+        self.players = [None, None, None, None]
+        self._init_player(self.position)
+        if self.verbose:
+            print(f"BBA Version (DLL): {self.players[self.position].version()}")
 
-            # Iterate through the conventions array and set conventions for a player at a specific position
-            for convention, selected in self.our_conventions.items():
-                self.players[position].set_conventions(we, convention, selected)
+    def _init_player(self, position):
+        if self.players[position] is not None:
+            return
+        player = self._epbot_cls()
+        if position % 2 == 0:  # N (0) and S (2)
+            we = self.C_NS
+            they = self.C_WE
+        else:  # E (1) and W (3)
+            we = self.C_WE
+            they = self.C_NS
 
-            # Iterate through the conventions array and set conventions for a player at a specific position
-            for convention, selected in self.their_conventions.items():
-                self.players[position].set_conventions(they, convention, selected)
+        player.set_system_type(we, int(self.our_system))
+        player.set_system_type(they, int(self.their_system))
+        if self.verbose:
+            print(f"Our system: {self.our_system_file}")
+            print(f"Their system: {self.their_system_file}")
+            print("Our System   :", player.system_name(we))
+            print("Their System :", player.system_name(they))
 
-            # Set scoring type
-            if scoring_matchpoint == True:
-                self.players[position].scoring = self.SCORING_MATCH_POINTS
-            else:
-                self.players[position].scoring = self.SCORING_IMP
+        for convention, selected in self.our_conventions.items():
+            player.set_conventions(we, convention, selected)
+
+        for convention, selected in self.their_conventions.items():
+            player.set_conventions(they, convention, selected)
+
+        if self.scoring_matchpoint == True:
+            player.scoring = self.SCORING_MATCH_POINTS
+        else:
+            player.scoring = self.SCORING_IMP
+        self.players[position] = player
+
+    def _ensure_all_players(self):
+        for pos in range(4):
+            self._init_player(pos)
 
     def version(self):
         dll = BBABotBid.get_dll()  # Retrieve the loaded DLL classes through the singleton
@@ -446,6 +453,16 @@ class BBABotBid:
         The first line is `System type = N` and is the only line that is not a
         convention; every other line is `key = 0` or `key = 1`.
         """
+        try:
+            abs_path = os.path.abspath(path)
+            mtime = os.path.getmtime(abs_path)
+            cache_key = (abs_path, mtime)
+            cached = BBABotBid._cc_cache.get(cache_key)
+            if cached is not None:
+                return cached
+        except OSError:
+            cache_key = None
+
         conventions = {}
         system = -1
 
@@ -462,6 +479,8 @@ class BBABotBid:
             print(f"{Fore.RED}Error: Unable to load {path}{Style.RESET_ALL}")
             raise RuntimeError(f"Unable to load convention card {path}") from ex
 
+        if cache_key is not None:
+            BBABotBid._cc_cache[cache_key] = (conventions, system)
         return conventions, system
 
 
@@ -927,6 +946,7 @@ class BBABotBid:
         return arr_suits
 
     def bid_hand(self, auction, deal):
+        self._ensure_all_players()
         # To get deterministic result the hand is always North
         position = 0
         dealer = ((self.dealer - self.position) + 4) % 4 

@@ -72,7 +72,38 @@ from werkzeug.exceptions import HTTPException
 import json
 import logging
 from logging.handlers import TimedRotatingFileHandler
+from collections import OrderedDict
 from threading import BoundedSemaphore, Lock
+
+_BBA_PLAY_FEATURES_CACHE = OrderedDict()
+_BBA_PLAY_FEATURES_CACHE_MAX = 512
+_BBA_PLAY_FEATURES_LOCK = Lock()
+
+
+def _get_bba_play_features(our_cc, their_cc, position_i, vuln, dealer_i, mp, auction, effective_verbose):
+    """Cached BBA aceking + auction explanation for /play (constant across all 52 cards of a deal)."""
+    key = (our_cc, their_cc, position_i, bool(vuln[0]), bool(vuln[1]), dealer_i, bool(mp), tuple(auction))
+    if not effective_verbose:
+        with _BBA_PLAY_FEATURES_LOCK:
+            cached = _BBA_PLAY_FEATURES_CACHE.get(key)
+            if cached is not None:
+                _BBA_PLAY_FEATURES_CACHE.move_to_end(key)
+                aceking, explanation, preempted = cached
+                return dict(aceking), list(explanation), preempted
+
+    from bba.BBA import BBABotBid
+    bba_bot = BBABotBid(our_cc, their_cc, position_i, "KJ53.KJ7.AT92.K5", vuln, dealer_i, mp, effective_verbose)
+    aceking = bba_bot.find_aces(auction)
+    explanation, _, preempted = bba_bot.explain_auction(auction)
+
+    if not effective_verbose:
+        with _BBA_PLAY_FEATURES_LOCK:
+            _BBA_PLAY_FEATURES_CACHE[key] = (dict(aceking), list(explanation), preempted)
+            _BBA_PLAY_FEATURES_CACHE.move_to_end(key)
+            while len(_BBA_PLAY_FEATURES_CACHE) > _BBA_PLAY_FEATURES_CACHE_MAX:
+                _BBA_PLAY_FEATURES_CACHE.popitem(last=False)
+
+    return aceking, explanation, preempted
 
 import health
 from observability import BEN_PLAY_PHASE, lock_timed, phase_timed
@@ -1323,13 +1354,10 @@ def play():
         aceking = {}
         if models.use_bba_to_count_aces:
             with phase_timed("bba_aceking", timings):
-                from bba.BBA import BBABotBid
-                bba_bot = BBABotBid(models.bba_our_cc, models.bba_their_cc, position_i, "KJ53.KJ7.AT92.K5", vuln, dealer_i, models.matchpoint, effective_verbose)
-                aceking = bba_bot.find_aces(auction)
+                aceking, explanation, preempted = _get_bba_play_features(
+                    models.bba_our_cc, models.bba_their_cc, position_i, vuln, dealer_i, models.matchpoint, auction, effective_verbose
+                )
                 features["aceking"] = aceking
-                #bba_bot.get_sample(auction)
-                bba_bot = BBABotBid(models.bba_our_cc, models.bba_their_cc, position_i, "KJ53.KJ7.AT92.K5", vuln, dealer_i, models.matchpoint, effective_verbose)
-                explanation, _, preempted = bba_bot.explain_auction(auction)
                 features["Explanation"] = explanation
                 features["preempted"] = preempted
         else:
