@@ -1,7 +1,8 @@
+import numpy as np
 import tensorflow as tf
 from nn.keras_compat import load_model
 from nn.timing import ModelTimer
-from nn.batch_pad import padded_size, pad, unpad
+from nn.batch_pad import padded_size, pad, unpad_numpy
 
 class Bidder:
     
@@ -36,6 +37,6 @@ class Bidder:
         # Perform the model prediction (returns tensors)
         n = len(x)
         with ModelTimer.time_call('bidder'):
-            bids, alerts = unpad(self.pred_fun_tf(pad(x, padded_size(n))), n)
-        return bids.numpy(), alerts.numpy()
+            bids, alerts = unpad_numpy(self.pred_fun_tf(pad(x, padded_size(n), np.float16)), n)
+        return bids, alerts
 

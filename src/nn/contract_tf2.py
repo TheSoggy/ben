@@ -1,7 +1,8 @@
+import numpy as np
 import tensorflow as tf
 from tensorflow.keras.models import load_model
 from nn.timing import ModelTimer
-from nn.batch_pad import padded_size, pad, unpad
+from nn.batch_pad import padded_size, pad, unpad_numpy
 
 class Contract:
 
@@ -22,5 +23,5 @@ class Contract:
     def pred_fun(self, x):
         n = len(x)
         with ModelTimer.time_call('contract'):
-            result = unpad(self._pred_fun_tf(pad(x, padded_size(n))), n)
+            result = unpad_numpy(self._pred_fun_tf(pad(x, padded_size(n), np.float16)), n)
         return result

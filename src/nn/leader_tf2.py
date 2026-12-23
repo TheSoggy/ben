@@ -1,7 +1,8 @@
+import numpy as np
 import tensorflow as tf
 from tensorflow.keras.models import load_model
 from nn.timing import ModelTimer
-from nn.batch_pad import padded_size, pad, unpad
+from nn.batch_pad import padded_size, pad, unpad_numpy
 
 class Leader:
 
@@ -26,5 +27,5 @@ class Leader:
         n = len(x)
         size = padded_size(n)
         with ModelTimer.time_call('leader'):
-            result = unpad(self.pred_fun_tf(pad(x, size), pad(b, size)), n)
-        return result.numpy()
+            result = unpad_numpy(self.pred_fun_tf(pad(x, size, np.float16), pad(b, size, np.float16)), n)
+        return result
