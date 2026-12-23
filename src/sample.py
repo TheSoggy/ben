@@ -1519,40 +1519,83 @@ class Sample:
         if self.verbose:
             print(f"Samples {bidding_states[0].shape[0]} before checking opening lead (after shape and hcp and bidding)")
 
-        # reject samples inconsistent with the opening lead
-        # We will only check opening lead if we have a lot of samples, as we can't trust other will follow the same lead rules
-        if self.lead_accept_threshold > 0:
-            bidding_states_ol, sorted_min_bid_scores_ol, lead_scores_ol, lead_scores = self.validate_opening_lead_for_sample(trick_i, hidden_1_i, hidden_2_i, opening_lead52, models, auction, vuln, bidding_states, sorted_min_bid_scores)
-            # Count how many samples we found matching the bidding
-            valid_bidding_samples = np.sum(sorted_min_bid_scores_ol > self.bid_extend_play_threshold)
-            if self.verbose:
-                print(f"Samples {bidding_states_ol[0].shape[0]} after checking lead. {valid_bidding_samples} possible samples. After validation: {bidding_states_ol[0].shape[0]}")
-            # We trust bidding more than opening lead
-            #if valid_bidding_samples > self.sample_hands_play / 5:
-            bidding_states, sorted_min_bid_scores, lead_scores = bidding_states_ol, sorted_min_bid_scores_ol, lead_scores_ol
-        else:  
-            lead_scores = -np.ones(bidding_states[0].shape[0], dtype=np.float32)
-
-        assert bidding_states[0].shape[0] > 0, "No samples after opening lead"
-
         # The play checks below run the same card play model on the same samples, so the
         # predictions are shared between them for this decision
         play_cache = {}
 
-        # no play validation for the last tricks (Right or wrong?)
-        if trick_i + 1 <= 11:
-            bidding_states_play, sorted_min_bid_scores_play, lead_scores_play, play_scores_play, play_scores = self.validate_play_until_now(player_i, trick_i, current_trick, leader_i, player_cards_played, hidden_1_i, hidden_2_i, bidding_states, sorted_min_bid_scores, models, contract, lead_scores, play_cache)
-            # Count how many samples we found matching the bidding
-            valid_bidding_samples = np.sum(sorted_min_bid_scores_play > self.bid_extend_play_threshold)
-            if self.verbose:
-                print(f"Samples {bidding_states_play[0].shape[0]} after checking play. {valid_bidding_samples} possible samples")
-            # We trust bidding more than play
-            if valid_bidding_samples > self.min_sample_hands_play:
-                bidding_states, sorted_min_bid_scores, lead_scores, play_scores = bidding_states_play, sorted_min_bid_scores_play, lead_scores_play, play_scores_play
-            #else:
-            #    play_scores = -np.ones(bidding_states[0].shape[0], dtype=np.float32)
-        else:
-            play_scores = -np.ones(bidding_states[0].shape[0], dtype=np.float32)
+        # Exact good-bidding-score-first fast-path (tricks 1..10):
+        # sorted_min_bid_scores is sorted descending, so samples > bidding_threshold_sampling
+        # form a contiguous prefix [:n_good]. If >= sample_hands_play of those good samples
+        # pass opening-lead and play validation without threshold reduction, line 1439 would
+        # discard all remaining samples [n_good:] anyway, so we skip running lead/play NNs on them.
+        fast_path_done = False
+        n_total_bidding = bidding_states[0].shape[0]
+        n_good_bidding = int(np.sum(sorted_min_bid_scores > self.bidding_threshold_sampling))
+        if (
+            trick_i + 1 <= 10
+            and n_good_bidding >= max(self.sample_hands_play, int(1.4 * self.sample_hands_play))
+            and (n_total_bidding - n_good_bidding) >= 64
+        ):
+            good_states = [s[:n_good_bidding] for s in bidding_states]
+            good_bid_scores = sorted_min_bid_scores[:n_good_bidding]
+            ol_ok = True
+            if self.lead_accept_threshold > 0:
+                good_states_ol, good_bid_scores_ol, good_lead_scores_ol, _, ol_reduced = self.validate_opening_lead_for_sample(
+                    trick_i, hidden_1_i, hidden_2_i, opening_lead52, models, auction, vuln,
+                    good_states, good_bid_scores, return_reduced=True
+                )
+                if ol_reduced or good_states_ol[0].shape[0] < self.sample_hands_play:
+                    ol_ok = False
+                else:
+                    good_states, good_bid_scores, good_lead_scores = good_states_ol, good_bid_scores_ol, good_lead_scores_ol
+            else:
+                good_lead_scores = -np.ones(n_good_bidding, dtype=np.float32)
+
+            if ol_ok:
+                good_states_play, good_bid_scores_play, good_lead_scores_play, good_play_scores_play, _, play_reduced = self.validate_play_until_now(
+                    player_i, trick_i, current_trick, leader_i, player_cards_played,
+                    hidden_1_i, hidden_2_i, good_states, good_bid_scores, models, contract,
+                    good_lead_scores, play_cache, return_reduced=True
+                )
+                n_play_good = good_states_play[0].shape[0]
+                if not play_reduced and n_play_good >= self.sample_hands_play and n_play_good > self.min_sample_hands_play:
+                    bidding_states = good_states_play
+                    sorted_min_bid_scores = good_bid_scores_play
+                    lead_scores = good_lead_scores_play
+                    play_scores = good_play_scores_play
+                    fast_path_done = True
+
+        if not fast_path_done:
+            # reject samples inconsistent with the opening lead
+            # We will only check opening lead if we have a lot of samples, as we can't trust other will follow the same lead rules
+            if self.lead_accept_threshold > 0:
+                bidding_states_ol, sorted_min_bid_scores_ol, lead_scores_ol, lead_scores = self.validate_opening_lead_for_sample(trick_i, hidden_1_i, hidden_2_i, opening_lead52, models, auction, vuln, bidding_states, sorted_min_bid_scores)
+                # Count how many samples we found matching the bidding
+                valid_bidding_samples = np.sum(sorted_min_bid_scores_ol > self.bid_extend_play_threshold)
+                if self.verbose:
+                    print(f"Samples {bidding_states_ol[0].shape[0]} after checking lead. {valid_bidding_samples} possible samples. After validation: {bidding_states_ol[0].shape[0]}")
+                # We trust bidding more than opening lead
+                #if valid_bidding_samples > self.sample_hands_play / 5:
+                bidding_states, sorted_min_bid_scores, lead_scores = bidding_states_ol, sorted_min_bid_scores_ol, lead_scores_ol
+            else:  
+                lead_scores = -np.ones(bidding_states[0].shape[0], dtype=np.float32)
+
+            assert bidding_states[0].shape[0] > 0, "No samples after opening lead"
+
+            # no play validation for the last tricks (Right or wrong?)
+            if trick_i + 1 <= 11:
+                bidding_states_play, sorted_min_bid_scores_play, lead_scores_play, play_scores_play, play_scores = self.validate_play_until_now(player_i, trick_i, current_trick, leader_i, player_cards_played, hidden_1_i, hidden_2_i, bidding_states, sorted_min_bid_scores, models, contract, lead_scores, play_cache)
+                # Count how many samples we found matching the bidding
+                valid_bidding_samples = np.sum(sorted_min_bid_scores_play > self.bid_extend_play_threshold)
+                if self.verbose:
+                    print(f"Samples {bidding_states_play[0].shape[0]} after checking play. {valid_bidding_samples} possible samples")
+                # We trust bidding more than play
+                if valid_bidding_samples > self.min_sample_hands_play:
+                    bidding_states, sorted_min_bid_scores, lead_scores, play_scores = bidding_states_play, sorted_min_bid_scores_play, lead_scores_play, play_scores_play
+                #else:
+                #    play_scores = -np.ones(bidding_states[0].shape[0], dtype=np.float32)
+            else:
+                play_scores = -np.ones(bidding_states[0].shape[0], dtype=np.float32)
         if self.verbose:
             print(f"Samples {bidding_states[0].shape[0]} after checking the play. Trick {trick_i + 1}")
 
@@ -1774,7 +1817,7 @@ class Sample:
 
         return accept, c_hcp, c_shp.flatten()
 
-    def validate_opening_lead_for_sample(self, trick_i, hidden_1_i, hidden_2_i, opening_lead52, models, auction, vuln, states, bid_scores):
+    def validate_opening_lead_for_sample(self, trick_i, hidden_1_i, hidden_2_i, opening_lead52, models, auction, vuln, states, bid_scores, return_reduced=False):
         if self.verbose:
             print("validate_opening_lead_for_sample:", "lead_accept_threshold:", self.lead_accept_threshold, 
                   "lead_accept_threshold_partner_trust:", self.lead_accept_threshold_partner_trust,
@@ -1784,6 +1827,7 @@ class Sample:
         # The primary idea is to filter away hands, that lead the Q as it denies the K
         lead_scores = -np.ones(states[0].shape[0], dtype=np.float32)
         lead_scores_unfiltered = lead_scores.copy()
+        threshold_reduced = False
         # Opening leader is in first seat (0)
         if (hidden_1_i == 0 or hidden_2_i == 0): 
             # Here we should probably remove leads that should not be possible.
@@ -1806,12 +1850,15 @@ class Sample:
             
             if states[0].shape[0] >= self.min_sample_hands_play:
                 while np.sum(lead_scores_unfiltered >= lead_accept_threshold) < self.min_sample_hands_play and lead_accept_threshold > 0:
+                    threshold_reduced = True
                     # We are RHO and trust partners lead
                     lead_accept_threshold *= 0.5
                     if lead_accept_threshold < 0.001:
                         if self.verbose:
                             print("Skipping validation of opening lead as no samples above threshold")           
                             print(f"lead_scores: {lead_scores}\n") 
+                        if return_reduced:
+                            return states, bid_scores, lead_scores, lead_scores_unfiltered, threshold_reduced
                         return states, bid_scores, lead_scores, lead_scores_unfiltered
 
                 # If we did not find 2 samples we ignore the test for opening lead
@@ -1821,25 +1868,33 @@ class Sample:
                     bid_scores = bid_scores[mask]
                     lead_scores = lead_scores_unfiltered[mask]
                 else:
+                    threshold_reduced = True
                     if self.verbose:
                         print("Skipping filtering of opening as only 1 or less samples")            
 
             else:
+                threshold_reduced = True
                 if self.verbose:
                     print(f"Skipping filtering of opening lead due to to few samples: {states[0].shape[0]} need {self.min_sample_hands_play}")            
         else:
             if self.verbose:
                 print("Opening lead not from hidden hand")         
+        if return_reduced:
+            return states, bid_scores, lead_scores, lead_scores_unfiltered, threshold_reduced
         return states, bid_scores, lead_scores, lead_scores_unfiltered
 
     def predict_play(self, model, x, play_cache=None):
         # Card play model predictions for the samples x, reusing rows already predicted for
-        # this decision. A row's prediction does not depend on the other rows in the batch.
+        # this decision. Within a decision, columns 32: are identical across samples and
+        # columns :32 at every trick are uniquely determined by the initial hand x[:, 0, :32].
         if play_cache is None:
             return model.pred_fun(x)
+        n = x.shape[0]
+        if n == 0:
+            return model.pred_fun(x)
         cache = play_cache.setdefault((model.name, x.shape[1]), {})
-        flat = np.ascontiguousarray(x).reshape(x.shape[0], -1)
-        keys = [row.tobytes() for row in flat]
+        hands0 = np.ascontiguousarray(x[:, 0, :32])
+        keys = [row.tobytes() for row in hands0]
         missing = [i for i, key in enumerate(keys) if key not in cache]
         if missing:
             for i, p in zip(missing, model.pred_fun(x[missing])):
@@ -1850,7 +1905,7 @@ class Sample:
     # In principle we do this to eliminated hands, where the card played is inconsistent with the sample
     # We should probably only validate partner as he follow our rules (what is in the neural net)
     # But it will also help us in eleminating hands, where the play would be illogical
-    def validate_play_until_now(self, player_i, trick_i, current_trick, leader_i, player_cards_played, hidden_1_i, hidden_2_i, states, bidding_scores, models, contract, lead_scores, play_cache=None):
+    def validate_play_until_now(self, player_i, trick_i, current_trick, leader_i, player_cards_played, hidden_1_i, hidden_2_i, states, bidding_scores, models, contract, lead_scores, play_cache=None, return_reduced=False):
         # If they don't cover they dont have that card
         # Should be implemented as a logical rule TODO
         if self.verbose:
@@ -1906,7 +1961,14 @@ class Sample:
 
             # No cards played except opening lead, so just return
             if len(cards_played) == 0:
+                if return_reduced:
+                    return states, bidding_scores, lead_scores, min_play_scores, min_play_scores, False
                 return states, bidding_scores, lead_scores, min_play_scores, min_play_scores
+
+            # Opening lead score at index 0 is overwritten with 1 below; when it is the
+            # only card played by LHO, the NN output has zero effect on min_play_scores.
+            if p_i == 0 and models.opening_lead_included and len(cards_played) == 1:
+                continue
             
             if self.verbose:
                 print(f"cards_played by {p_i} {cards_played}")
@@ -1958,7 +2020,9 @@ class Sample:
 
         min_play_scores_unfiltered = min_play_scores.copy()
 
+        threshold_reduced = False
         while np.sum(min_play_scores > play_accept_threshold) < self.min_play_accept_threshold_samples and play_accept_threshold > 0:
+            threshold_reduced = True
             play_accept_threshold -= 0.01
             #print(f"play_accept_threshold {play_accept_threshold:0.3f} reduced")
         
@@ -1967,6 +2031,8 @@ class Sample:
         lead_scores = lead_scores[s_accepted]
         bidding_scores = bidding_scores[s_accepted]
         min_play_scores = min_play_scores[s_accepted]
+        if return_reduced:
+            return states, bidding_scores, lead_scores, min_play_scores, min_play_scores_unfiltered, threshold_reduced
         return states, bidding_scores, lead_scores, min_play_scores, min_play_scores_unfiltered
     
     def validate_logical_play(self, player_i, trick_i, current_trick, leader_i, player_cards_played, hidden_1_i, hidden_2_i, states, models, contract, play_cache=None):
@@ -2042,6 +2108,8 @@ class Sample:
         discard_scores = np.ones(states[0].shape[0], dtype=np.float32)
 
         strain_i = bidding.get_strain_i(contract)
+        if strain_i == 0:
+            return discard_scores
         # Select playing models based on NT orsuit
         playermodelindex = 0 if strain_i == 0 else 4
 
@@ -2053,6 +2121,9 @@ class Sample:
             if trick_i == 0 and p_i == 0:
                 continue
             if discards[p_i] == set():
+                continue
+            non_trump_discards = [(t, c) for (t, c) in discards[p_i] if (c // 8 + 1) != strain_i]
+            if not non_trump_discards:
                 continue
             card_played_current_trick = []
             for i, card in enumerate(current_trick):
