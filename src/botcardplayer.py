@@ -465,6 +465,9 @@ class CardPlayer:
 
         current_trick_players = [(leader_i + i) % 4 for i in range(len(current_trick52))]
         rng = self.get_random_generator()
+        own_hand_str = deck52.deal_to_str(self.hand52)
+        pub_hand_str = deck52.deal_to_str(self.public52)
+        pub_hand_idx = [1, 3, 1, 1][self.player_i]
         hands_pbn = []
         for i in range(n_samples):
             hands = [None, None, None, None]
@@ -472,8 +475,8 @@ class CardPlayer:
                 rng.shuffle(pips[j])
             pip_i = [0, 0, 0, 0]
 
-            hands[self.player_i] = deck52.deal_to_str(self.hand52)
-            hands[[1,3,1,1][self.player_i]] = deck52.deal_to_str(self.public52)
+            hands[self.player_i] = own_hand_str
+            hands[pub_hand_idx] = pub_hand_str
 
             for j in range(4):
                 if hands[j] is None:

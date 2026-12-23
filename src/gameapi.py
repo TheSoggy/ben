@@ -1054,6 +1054,7 @@ def systems():
 
 @app.route('/bid')
 def bid():
+    prev_mp = models.matchpoint
     try:
         t_start = time.time()
         if request.args.get("dealno"):
@@ -1061,7 +1062,7 @@ def bid():
             dealno = "{}-{}".format(dealno, datetime.datetime.now().strftime("%Y-%m-%d"))    
         else:
             dealno = "-{}".format(datetime.datetime.now().strftime("%Y-%m-%d"))  
-        mp = models.matchpoint      
+        mp = prev_mp
         if request.args.get("tournament"):
             mp = request.args.get("tournament").lower() == "mp"
             models.matchpoint = mp
@@ -1150,9 +1151,12 @@ def bid():
         handle_exception(e)
         error_message = "An error occurred: {}".format(str(e))
         return jsonify({"error": error_message}), 400  # HTTP status code 500 for internal server error    
+    finally:
+        models.matchpoint = prev_mp
     
 @app.route('/lead')
 def lead():
+    prev_mp = models.matchpoint
     try:
         t_start = time.time()
         if request.args.get("dealno"):
@@ -1160,7 +1164,7 @@ def lead():
             dealno = "{}-{}".format(dealno, datetime.datetime.now().strftime("%Y-%m-%d"))    
         else:
             dealno = "-{}".format(datetime.datetime.now().strftime("%Y-%m-%d"))   
-        mp = models.matchpoint     
+        mp = prev_mp
         if request.args.get("tournament"):
             mp = request.args.get("tournament").lower() == "mp"
             models.matchpoint = mp
@@ -1228,11 +1232,14 @@ def lead():
         handle_exception(e)
         error_message = "An error occurred: {}".format(str(e))
         return jsonify({"error": error_message}), 400  # HTTP status code 500 for internal server error
+    finally:
+        models.matchpoint = prev_mp
 
 
 @app.route('/play')
 @limiter.limit("10000/hour;100/minute", exempt_when=is_internal_request)
 def play():
+    prev_mp = models.matchpoint
     try:
         t_start = time.time()
         if request.args.get("dealno"):
@@ -1240,7 +1247,7 @@ def play():
             dealno = "{}-{}".format(dealno, datetime.datetime.now().strftime("%Y-%m-%d"))    
         else:
             dealno = "-{}".format(datetime.datetime.now().strftime("%Y-%m-%d"))        
-        mp = models.matchpoint
+        mp = prev_mp
         if request.args.get("tournament"):
             mp = request.args.get("tournament").lower() == "mp"
             models.matchpoint = mp
@@ -1391,6 +1398,8 @@ def play():
         handle_exception(e)
         error_message = "An error occurred: {}".format(str(e))
         return jsonify({"error": error_message}), 400  # HTTP status code 500 for internal server error
+    finally:
+        models.matchpoint = prev_mp
 
 def get_binary_contract(position, vuln, hand_str, dummy_str, n_cards=32):
     X = np.zeros(2 + 2 * n_cards, dtype=np.float16)

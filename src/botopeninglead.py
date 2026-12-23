@@ -439,6 +439,11 @@ class BotLead:
         tricks_needed = 13 - (level + 6) + 1
 
         t_start = time.time()
+        # Precompute the 3 sampled hidden hands' PBN suffix once across all candidate leads
+        other_hands_pbn = [
+            ' '.join(deck52.handxxto52str(hand, self.models.n_cards_bidding) for hand in accepted_samples[i])
+            for i in range(n_accepted)
+        ]
         for j, lead_card_i in enumerate(lead_card_indexes):
             # Subtract the opening lead from the hand
             lead_hand = self.hand52[0]
@@ -462,10 +467,11 @@ class BotLead:
             if self.verbose:
                 print(f"Opening lead being examined: {Card.from_code(opening_lead52)} {n_accepted} samples. " , end="")
             t_start = time.time()
-            hands_pbn = []
-            for i in range(n_accepted):
-                sample_pbn = 'N:' + hand_str + ' ' + ' '.join(deck52.handxxto52str(hand,self.models.n_cards_bidding) for hand in accepted_samples[i])
-                hands_pbn.append(deck52.convert_cards(sample_pbn,opening_lead52, hand_str, self.get_random_generator(),self.models.n_cards_bidding))
+            prefix = 'N:' + hand_str + ' '
+            hands_pbn = [
+                deck52.convert_cards(prefix + other_hands_pbn[i], opening_lead52, hand_str, self.get_random_generator(), self.models.n_cards_bidding)
+                for i in range(n_accepted)
+            ]
                 # lead is relative to the order in the PBN-file, so West is 0 here
             onlead = 0
                 

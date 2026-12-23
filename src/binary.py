@@ -226,52 +226,16 @@ def get_shape_array(hand):
 
 def get_hcp(hand):
     x = hand.reshape((hand.shape[0], 4, -1))
-    A = np.zeros_like(x)
-    A[:, :, 0] = 1
-    K = np.zeros_like(x)
-    K[:, :, 1] = 1
-    Q = np.zeros_like(x)
-    Q[:, :, 2] = 1
-    J = np.zeros_like(x)
-    J[:, :, 3] = 1
-
-    points = 4 * A * x + 3 * K * x + 2 * Q * x + J * x
-
-    return np.sum(points, axis=(1, 2))
+    return np.sum(4 * x[:, :, 0] + 3 * x[:, :, 1] + 2 * x[:, :, 2] + x[:, :, 3], axis=1)
 
 def get_hcp_adjusted(hand):
     x = hand.reshape((hand.shape[0], 4, -1))
-    A = np.zeros_like(x)
-    A[:, :, 0] = 1
-    K = np.zeros_like(x)
-    K[:, :, 1] = 1
-    Q = np.zeros_like(x)
-    Q[:, :, 2] = 1
-    J = np.zeros_like(x)
-    J[:, :, 3] = 1
-    T = np.zeros_like(x)
-    T[:, :, 4] = 1
-
-    points = 4.25 * A * x + 3 * K * x + 2 * Q * x + 1 * J * x + 0.25 * T * x
-
-    totalpoints = np.sum(points, axis=(1, 2))
+    points = 4.25 * x[:, :, 0] + 3 * x[:, :, 1] + 2 * x[:, :, 2] + x[:, :, 3] + 0.25 * x[:, :, 4]
+    totalpoints = np.sum(points, axis=1)
     # We will not adjust non opening hands
     if totalpoints < 14:
-        points = 4 * A * x + 3 * K * x + 2 * Q * x + 1 * J * x 
-    
-    # Could be a 6-card suit with 2 honors should be upgraded
-    # Perhaps deduct some hcp if 4333
-    #suit_counts = np.sum(x, axis=2)
-    #print("Hand: ", hand)
-    #print(x)
-    #print("Suit counts: ", suit_counts)
-    #print("HCP: ", get_hcp(hand))
-    #print("Points: ", points)
-    #print("HCP adjusted: ", np.sum(points, axis=(1, 2)))
-
-    hcp_adjusted = np.sum(points, axis=(1, 2))
-
-    return hcp_adjusted
+        return np.sum(4 * x[:, :, 0] + 3 * x[:, :, 1] + 2 * x[:, :, 2] + x[:, :, 3], axis=1)
+    return totalpoints
 
 def get_hcp_suit(suit):
     points = 4 * suit[0] + 3 * suit[1] + 2 * suit[2] + suit[3]
@@ -370,90 +334,71 @@ def  get_auction_binary_sampling(n_steps, auction_input, hand_ix, hand, vuln, mo
 
     n_samples = hand.shape[0]
     bids = 4 if models.model_version >= 2 else 3
-    # Do not add 2 cells for biddingsystem, we will add the at the end of the function
-    X = np.zeros((n_samples, n_steps, 2 + 1 + 4 + n_cards + bids*40), dtype=np.float16)
+    has_sys = not (models.model_version == 0 or models.ns == -1)
+    offset = 2 if has_sys else 0
+    width = offset + 2 + 1 + 4 + n_cards + bids * 40
+    X = np.zeros((n_samples, n_steps, width), dtype=np.float16)
+
+    if has_sys:
+        if hand_ix % 2 == 0:
+            X[:, :, 0] = models.ns
+            X[:, :, 1] = models.ew
+        else:
+            X[:, :, 0] = models.ew
+            X[:, :, 1] = models.ns
 
     vuln_us_them = np.array([vuln[hand_ix % 2], vuln[(hand_ix + 1) % 2]], dtype=np.float16)
     shp = (get_shape(hand) - 3.25) / 1.75
     hcp = (get_hcp(hand) - 10) / 4
 
-    auction = auction_input
-
+    pad_start = bidding.BID2ID['PAD_START']
+    pad_end = bidding.BID2ID['PAD_END']
     bid_i = hand_ix
-    if isinstance(auction, list):
-        #print("Using auction list")
-        auction_input = auction_input + ['PAD_END'] * 4 * n_steps
-        auction = bidding.BID2ID['PAD_END'] * np.ones((n_samples, len(auction_input)), dtype=np.int32)
-        for i, bid in enumerate(auction_input):
-            auction[:, i] = bidding.BID2ID[bid]
-        while np.all(auction[:, bid_i] == bidding.BID2ID['PAD_START']):
+    if isinstance(auction_input, list):
+        bid2id = bidding.BID2ID
+        auction_ids = [bid2id[b] for b in auction_input] + [pad_end] * (4 * n_steps)
+        while auction_ids[bid_i] == pad_start:
             bid_i += 4
+        use_1d = True
     else:
+        auction = auction_input
         if len(auction) > 0:
-            while np.all(auction[:, bid_i] == bidding.BID2ID['PAD_START']):
+            while np.all(auction[:, bid_i] == pad_start):
                 bid_i += 4
+        use_1d = False
 
-    X[:, :, :2] = vuln_us_them
-    X[:, :, 2:3] = hcp.reshape((n_samples, 1, 1))
-    X[:, :, 3:7] = shp.reshape((n_samples, 1, 4))
-    X[:, :, 7:7+n_cards] = hand.reshape((n_samples, 1, n_cards))
+    X[:, :, offset:offset + 2] = vuln_us_them
+    X[:, :, offset + 2:offset + 3] = hcp.reshape((n_samples, 1, 1))
+    X[:, :, offset + 3:offset + 7] = shp.reshape((n_samples, 1, 4))
+    X[:, :, offset + 7:offset + 7 + n_cards] = hand.reshape((n_samples, 1, n_cards))
 
+    base = offset + 7 + n_cards
     step_i = 0
-    s_all = np.arange(n_samples, dtype=np.int32)
     while step_i < n_steps:
-        #print(step_i, bid_i, n_steps)
-        if bid_i - 4 >= 0:
-            my_bid = auction[:, bid_i - 4][0]
-            #print("Me", bidding.ID2BID[my_bid])
+        if use_1d:
+            my_bid = auction_ids[bid_i - 4] if bid_i - 4 >= 0 else pad_start
+            lho_bid = auction_ids[bid_i - 3] if bid_i - 3 >= 0 else pad_start
+            partner_bid = auction_ids[bid_i - 2] if bid_i - 2 >= 0 else pad_start
+            rho_bid = auction_ids[bid_i - 1] if bid_i - 1 >= 0 else pad_start
         else:
-            my_bid = bidding.BID2ID['PAD_START']
-            #print("Me", bidding.ID2BID[my_bid])
-        if bid_i - 3 >= 0:
-            lho_bid = auction[:, bid_i - 3][0]
-            #print("LHO", bidding.ID2BID[lho_bid])
-        else:
-            lho_bid = bidding.BID2ID['PAD_START']
-            #print("LHO", bidding.ID2BID[lho_bid])
-        if bid_i - 2 >= 0:
-            partner_bid = auction[:, bid_i - 2][0]
-            #print("PAR", bidding.ID2BID[partner_bid])
-        else:
-            partner_bid = bidding.BID2ID['PAD_START']
-            #print("PAR", bidding.ID2BID[partner_bid])
-        if bid_i - 1 >= 0:
-            rho_bid = auction[:, bid_i - 1][0]
-            #print("RHO", bidding.ID2BID[rho_bid])
-        else:
-            rho_bid = bidding.BID2ID['PAD_START']
-            #print("RHO", bidding.ID2BID[rho_bid])
+            my_bid = auction[0, bid_i - 4] if bid_i - 4 >= 0 else pad_start
+            lho_bid = auction[0, bid_i - 3] if bid_i - 3 >= 0 else pad_start
+            partner_bid = auction[0, bid_i - 2] if bid_i - 2 >= 0 else pad_start
+            rho_bid = auction[0, bid_i - 1] if bid_i - 1 >= 0 else pad_start
         if bids == 4:
-            X[s_all, step_i, 7+n_cards+my_bid] = 1
-            X[s_all, step_i, (7+n_cards+40)+lho_bid] = 1
-            X[s_all, step_i, (7+n_cards+2*40)+partner_bid] = 1
-            X[s_all, step_i, (7+n_cards+3*40)+rho_bid] = 1
+            X[:, step_i, base + my_bid] = 1
+            X[:, step_i, base + 40 + lho_bid] = 1
+            X[:, step_i, base + 80 + partner_bid] = 1
+            X[:, step_i, base + 120 + rho_bid] = 1
         else:
-            X[s_all, step_i, 7+n_cards+lho_bid] = 1
-            X[s_all, step_i, (7+n_cards+40)+partner_bid] = 1
-            X[s_all, step_i, (7+n_cards+2*40)+rho_bid] = 1
+            X[:, step_i, base + lho_bid] = 1
+            X[:, step_i, base + 40 + partner_bid] = 1
+            X[:, step_i, base + 80 + rho_bid] = 1
 
         step_i += 1
         bid_i += 4
 
-    # Insert bidding system, -1 means no system
-    if models.model_version == 0 or models.ns == -1 :
-        #print("Skipping bidding system")
-        return X
-
-    # Better to add these at the beginning of this function
-    padding_width = ((0, 0), (0, 0), (1, 0))
-    if (hand_ix % 2 == 0):
-        X_padded = np.pad(X, padding_width, mode='constant', constant_values=(models.ew))
-        X_padded = np.pad(X_padded, padding_width, mode='constant', constant_values=(models.ns))
-    else:
-        X_padded = np.pad(X, padding_width, mode='constant', constant_values=(models.ns))
-        X_padded = np.pad(X_padded, padding_width, mode='constant', constant_values=(models.ew))
-    
-    return X_padded
+    return X
 
 def get_number_of_bids(auction):
     bids = 0
