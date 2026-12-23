@@ -121,15 +121,15 @@ class Sample:
         # Strictly bounded, cross-request LRU caches for pure deterministic NN lookups
         # keyed by immutable (auction, seat, vuln, model) context -> hand bytes -> score/output.
         self._cache_lock = Lock()
-        self._bid_scores_cache = OrderedDict()        # max 64 contexts x 8192 hands
-        self._bid_scores_max_ctx = 64
-        self._bid_scores_max_hands = 8192
-        self._binfo_batch_cache = OrderedDict()       # max 64 contexts x 8192 hands (24-card -> 15 float16)
-        self._binfo_batch_max_ctx = 64
-        self._binfo_batch_max_hands = 8192
-        self._lead_scores_cache = OrderedDict()       # max 64 contexts x 8192 hands (32-card -> float32)
-        self._lead_scores_max_ctx = 64
-        self._lead_scores_max_hands = 8192
+        self._bid_scores_cache = OrderedDict()        # max 32 contexts x 2048 hands (< 8 MiB cap)
+        self._bid_scores_max_ctx = 32
+        self._bid_scores_max_hands = 2048
+        self._binfo_batch_cache = OrderedDict()       # max 32 contexts x 2048 hands (< 5 MiB cap)
+        self._binfo_batch_max_ctx = 32
+        self._binfo_batch_max_hands = 2048
+        self._lead_scores_cache = OrderedDict()       # max 32 contexts x 2048 hands (< 5 MiB cap)
+        self._lead_scores_max_ctx = 32
+        self._lead_scores_max_hands = 2048
 
     def _get_ctx_cache(self, outer_cache, ctx_key, max_ctx):
         ctx_dict = outer_cache.get(ctx_key)
