@@ -12,7 +12,8 @@ import deck52
 from util import get_all_hidden_cards32, get_all_hidden_cards, convert_to_probability_with_weight
 from configparser import ConfigParser
 from util import hand_to_str
-from collections import defaultdict
+from collections import defaultdict, OrderedDict
+from threading import Lock
 from colorama import Fore, Back, Style, init
 from objects import Card
 from openinglead.openinglead import validate_lead
@@ -117,9 +118,40 @@ class Sample:
 
         self.verbose = verbose
 
+        # Strictly bounded, cross-request LRU caches for pure deterministic NN lookups
+        # keyed by immutable (auction, seat, vuln, model) context -> hand bytes -> score/output.
+        self._cache_lock = Lock()
+        self._bid_scores_cache = OrderedDict()        # max 64 contexts x 8192 hands
+        self._bid_scores_max_ctx = 64
+        self._bid_scores_max_hands = 8192
+        self._binfo_batch_cache = OrderedDict()       # max 64 contexts x 8192 hands (24-card -> 15 float16)
+        self._binfo_batch_max_ctx = 64
+        self._binfo_batch_max_hands = 8192
+        self._lead_scores_cache = OrderedDict()       # max 64 contexts x 8192 hands (32-card -> float32)
+        self._lead_scores_max_ctx = 64
+        self._lead_scores_max_hands = 8192
+
+    def _get_ctx_cache(self, outer_cache, ctx_key, max_ctx):
+        ctx_dict = outer_cache.get(ctx_key)
+        if ctx_dict is None:
+            ctx_dict = {}
+            outer_cache[ctx_key] = ctx_dict
+            while len(outer_cache) > max_ctx:
+                outer_cache.popitem(last=False)
+        else:
+            outer_cache.move_to_end(ctx_key)
+        return ctx_dict
+
     def clear_sample_cache(self):
-        """Stub method for cache clearing. No caching currently implemented."""
+        """Per-request hook called by gameapi.play_api; cross-trick LRU caches are bounded and preserved."""
         pass
+
+    def reset_all_caches(self):
+        """Explicitly clear all cross-request LRU caches (for tests/diagnostics)."""
+        with self._cache_lock:
+            self._bid_scores_cache.clear()
+            self._binfo_batch_cache.clear()
+            self._lead_scores_cache.clear()
 
     @classmethod
     def from_conf(cls, conf: ConfigParser, verbose=False) -> "Sample":
@@ -502,11 +534,7 @@ class Sample:
     
     def get_bidding_info(self, n_steps, auction, nesw_i, hand, vuln, models):
         assert n_steps > 0, "n_steps should be greater than zero"
-        A = binary.get_auction_binary_sampling(n_steps, auction, nesw_i, hand, vuln, models, models.n_cards_bidding)
-        p_hcp, p_shp = models.binfo_model.pred_fun(A)
-
-        p_hcp = p_hcp.reshape((-1, n_steps, 3))[:, -1, :]
-        p_shp = p_shp.reshape((-1, n_steps, 12))[:, -1, :]
+        p_hcp, p_shp = binary.predict_binfo_single_cached(n_steps, auction, nesw_i, hand, vuln, models)
 
         c_hcp = (lambda x: 4 * x + 10)(p_hcp.copy())
         c_shp = (lambda x: 1.75 * x + 3.25)(p_shp.copy())
@@ -518,33 +546,89 @@ class Sample:
 
         return c_hcp, c_shp
     
+    def _score_bidding_hands_24(self, nesw_i, model, auction, vuln, handbidding, actual_bids, n_steps, models):
+        """Deduplicate 24-card hands within the batch and reuse scores from a bounded cross-request LRU cache."""
+        n = handbidding.shape[0]
+        if n == 0:
+            return np.ones(0, dtype=np.float32)
+
+        pad_start = bidding.BID2ID['PAD_START']
+        pad_end = bidding.BID2ID['PAD_END']
+        active_steps = [(i, int(actual_bids[i])) for i in range(n_steps) if actual_bids[i] not in (pad_start, pad_end)]
+        if not active_steps:
+            return np.ones(n, dtype=np.float32)
+
+        hands_i8 = np.ascontiguousarray(handbidding, dtype=np.int8)
+        keys = [row.tobytes() for row in hands_i8]
+
+        ctx_key = (
+            int(nesw_i),
+            id(model),
+            tuple(auction),
+            bool(vuln[0]),
+            bool(vuln[1]),
+            models.model_version,
+            models.ns,
+            models.ew,
+            models.n_cards_bidding,
+            n_steps,
+        )
+
+        with self._cache_lock:
+            ctx_cache = self._get_ctx_cache(self._bid_scores_cache, ctx_key, self._bid_scores_max_ctx)
+            scores = np.empty(n, dtype=np.float32)
+            missing_key_to_idx = {}
+            missing_rows = []
+            missing_keys = []
+            missing_targets = []
+            for idx, k in enumerate(keys):
+                val = ctx_cache.get(k)
+                if val is not None:
+                    scores[idx] = val
+                else:
+                    m_pos = missing_key_to_idx.get(k)
+                    if m_pos is None:
+                        m_pos = len(missing_rows)
+                        missing_key_to_idx[k] = m_pos
+                        missing_rows.append(idx)
+                        missing_keys.append(k)
+                    missing_targets.append((idx, m_pos))
+
+        if missing_rows:
+            unique_hands = handbidding[missing_rows]
+            X = binary.get_auction_binary_sampling(n_steps, auction, nesw_i, unique_hands, vuln, models, models.n_cards_bidding)
+            sample_bids, _ = model.pred_fun_seq(X)
+            sample_bids = sample_bids.reshape((len(missing_rows), n_steps, -1))
+
+            miss_scores = np.ones(len(missing_rows), dtype=np.float32)
+            for step_i, bid_id in active_steps:
+                miss_scores = np.minimum(miss_scores, sample_bids[:, step_i, bid_id])
+
+            for idx, m_pos in missing_targets:
+                scores[idx] = miss_scores[m_pos]
+
+            with self._cache_lock:
+                ctx_cache = self._get_ctx_cache(self._bid_scores_cache, ctx_key, self._bid_scores_max_ctx)
+                room = self._bid_scores_max_hands - len(ctx_cache)
+                if room > 0:
+                    limit = min(room, len(missing_keys))
+                    for k_i in range(limit):
+                        ctx_cache[missing_keys[k_i]] = float(miss_scores[k_i])
+
+        return scores
+
     def process_bidding(self, player, lho_pard_rho, min_scores_lho, min_scores_partner, min_scores_rho, 
                     auction, nesw_i, hand, vuln, models, index, actual_bids, n_steps, size, model, verbose):
         position = player["position"]
         bid_count = player["bid_count"]
         actual_bids = player["actual_bids"]        
         if bid_count > 0:
-            X = np.zeros((lho_pard_rho.shape[0], n_steps, size), dtype=np.float16)
-            # Create the input for bidding sequence - we use our hand and will overwrite it in next step
-            A = binary.get_auction_binary_sampling(n_steps, auction, (nesw_i + position) % 4, hand, vuln, models, models.n_cards_bidding)
-            X[:, :, :] = A
-            # Overwrite hand information withthe samples
-            X[:, :, 7+index:7+models.n_cards_bidding+index] = lho_pard_rho[:, position-1:position, :]
-            X[:, :, 2+index] = (binary.get_hcp(lho_pard_rho[:, position-1, :]).reshape((-1, 1)) - 10) / 4
-            X[:, :, 3+index:7+index] = (binary.get_shape(lho_pard_rho[:, position-1, :]).reshape((-1, 1, 4)) - 3.25) / 1.75
-
-            # Predict bids based on the model for the specific position
-            sample_bids, _ = model.pred_fun_seq(X)
+            pos_nesw = (nesw_i + position) % 4
+            min_scores = self._score_bidding_hands_24(
+                pos_nesw, model, auction, vuln, lho_pard_rho[:, position - 1, :], actual_bids, n_steps, models
+            )
             if verbose:
-                print("Model:   ", os.path.basename(model.model_path), "position", position, "bids", sample_bids.shape, "Exclude samples", self.exclude_samples)
-
-            sample_bids = sample_bids.reshape((lho_pard_rho.shape[0], n_steps, -1))
-
-            # Update min scores based on actual bids
-            min_scores = np.ones_like(min_scores_lho)
-            for i in range(n_steps):
-                if actual_bids[i] not in (bidding.BID2ID['PAD_START'], bidding.BID2ID['PAD_END']):
-                    min_scores = np.minimum(min_scores, sample_bids[:, i, actual_bids[i]])
+                print("Model:   ", os.path.basename(model.model_path), "position", position, "samples", len(min_scores), "Exclude samples", self.exclude_samples)
 
             # Filter samples and update all min scores arrays based on `exclude_samples`
             mask = min_scores >= self.exclude_samples
@@ -819,18 +903,7 @@ class Sample:
                 print("hand", hand_str)
                 print("vuln", vuln)
                 print("n_cards_bidding", models.n_cards_bidding)
-            A = binary.get_auction_binary_sampling(n_steps, auction, known_nesw, hand, vuln, models, models.n_cards_bidding)
-            #print(f"{Fore.YELLOW}Created A {rng.bit_generator.state['state']['state']}{Fore.RESET}")
-            #print(A.shape)
-            #for i in range(A.shape[1]):
-            #    arr_bytes = A[:,i,:].tobytes()  # Convert the array to bytes
-            #    print(f"{Fore.YELLOW}Hash of A{i}: {hashlib.sha256(arr_bytes).hexdigest()} {Fore.RESET}")  # Compute a SHA-256 hashhashlib.sha256(arr_bytes).hexdigest() 
-            #print(A[:,0,:])
-
-            p_hcp, p_shp = models.binfo_model.pred_fun(A)
-
-            p_hcp = p_hcp.reshape((-1, n_steps, 3))[:, -1, :]
-            p_shp = p_shp.reshape((-1, n_steps, 12))[:, -1, :]
+            p_hcp, p_shp = binary.predict_binfo_single_cached(n_steps, auction, known_nesw, hand, vuln, models)
 
             def f_trans_hcp(x): return 4 * x + 10
             def f_trans_shp(x): return 1.75 * x + 3.25
@@ -1018,16 +1091,65 @@ class Sample:
 
     def get_opening_lead_scores_nn(self, auction, vuln, models, handsamples, opening_lead_card):
         assert(handsamples.shape[1] == models.n_cards_play)
+        n_total = handsamples.shape[0]
+        if n_total == 0:
+            return np.zeros(0, dtype=np.float32)
+
         cards_in_suit = models.n_cards_play // 4
-        #handsamples = handsamples[:1,:]
         contract = bidding.get_contract(auction)
+        lead_model = models.lead_nt_model if (contract[1] == "N") else models.lead_suit_model
+
+        lead_ctx_key = (
+            tuple(auction),
+            bool(vuln[0]),
+            bool(vuln[1]),
+            int(opening_lead_card),
+            bool(self.lead_accept_threshold_suit),
+            bool(self.lead_accept_threshold_honors),
+            models.model_version,
+            models.ns,
+            models.ew,
+            models.n_cards_bidding,
+            models.n_cards_play,
+            id(models.binfo_model),
+            id(lead_model),
+        )
+
+        hands32_i8 = np.ascontiguousarray(handsamples, dtype=np.int8)
+        keys32 = [row.tobytes() for row in hands32_i8]
+
+        with self._cache_lock:
+            lead_cache = self._get_ctx_cache(self._lead_scores_cache, lead_ctx_key, self._lead_scores_max_ctx)
+            out_scores = np.empty(n_total, dtype=np.float32)
+            miss_key_to_idx = {}
+            miss_rows = []
+            miss_keys = []
+            miss_targets = []
+            for idx, k in enumerate(keys32):
+                val = lead_cache.get(k)
+                if val is not None:
+                    out_scores[idx] = val
+                else:
+                    m_pos = miss_key_to_idx.get(k)
+                    if m_pos is None:
+                        m_pos = len(miss_rows)
+                        miss_key_to_idx[k] = m_pos
+                        miss_rows.append(idx)
+                        miss_keys.append(k)
+                    miss_targets.append((idx, m_pos))
+
+        if not miss_rows:
+            return out_scores
+
+        miss_hands = handsamples[miss_rows]
+        n_miss = len(miss_rows)
 
         level = int(contract[0])
         strain = bidding.get_strain_i(contract)
         doubled = int('X' in contract)
         redbld = int('XX' in contract)
 
-        x = np.zeros((handsamples.shape[0], 42), dtype=np.float16)
+        x = np.zeros((n_miss, 42), dtype=np.float16)
         x[:, 0] = level
         x[:, 1 + strain] = 1
         x[:, 6] = doubled
@@ -1041,53 +1163,98 @@ class Sample:
 
         x[:, 8] = vuln_us
         x[:, 9] = vuln_them
-        # Model expect a 32 card deck
-        x[:, 10:] = handsamples
+        x[:, 10:] = miss_hands
 
-        b = np.zeros((handsamples.shape[0], 15), dtype=np.float16)
-
+        b = np.zeros((n_miss, 15), dtype=np.float16)
         n_steps = binary.calculate_step_bidding_info(auction)
-
         binfo_model = models.binfo_model
 
-        handbidding = handsamples
-
-        # convert the deck if different for play and bidding
         if models.n_cards_play != models.n_cards_bidding:
-            handbidding = binary.convert_hands(handsamples, models.n_cards_play, models.n_cards_bidding)
-
-        A = binary.get_auction_binary_sampling(n_steps, auction, lead_index, handbidding, vuln, models, models.n_cards_bidding)
-
-        p_hcp, p_shp = binfo_model.pred_fun(A)
-
-        b[:, :3] = p_hcp.reshape((-1, n_steps, 3))[:, -1, :].reshape((-1, 3))
-        b[:, 3:] = p_shp.reshape((-1, n_steps, 12))[:, -1, :].reshape((-1, 12))
-
-        if (contract[1] == "N"):
-            lead_softmax = models.lead_nt_model.pred_fun(x, b)
+            handbidding = binary.convert_hands(miss_hands, models.n_cards_play, models.n_cards_bidding)
         else:
-            lead_softmax = models.lead_suit_model.pred_fun(x, b)
+            handbidding = miss_hands
+
+        # Deduplicate 24-card hands for binfo_model and reuse bounded LRU cache across tricks
+        hands24_i8 = np.ascontiguousarray(handbidding, dtype=np.int8)
+        keys24 = [row.tobytes() for row in hands24_i8]
+        binfo_ctx_key = (
+            tuple(auction),
+            int(lead_index),
+            bool(vuln[0]),
+            bool(vuln[1]),
+            models.model_version,
+            models.ns,
+            models.ew,
+            models.n_cards_bidding,
+            n_steps,
+            id(binfo_model),
+        )
+
+        with self._cache_lock:
+            binfo_cache = self._get_ctx_cache(self._binfo_batch_cache, binfo_ctx_key, self._binfo_batch_max_ctx)
+            b_miss_key_to_idx = {}
+            b_miss_rows = []
+            b_miss_keys = []
+            b_miss_targets = []
+            for idx, k24 in enumerate(keys24):
+                b_row = binfo_cache.get(k24)
+                if b_row is not None:
+                    b[idx] = b_row
+                else:
+                    bm_pos = b_miss_key_to_idx.get(k24)
+                    if bm_pos is None:
+                        bm_pos = len(b_miss_rows)
+                        b_miss_key_to_idx[k24] = bm_pos
+                        b_miss_rows.append(idx)
+                        b_miss_keys.append(k24)
+                    b_miss_targets.append((idx, bm_pos))
+
+        if b_miss_rows:
+            A = binary.get_auction_binary_sampling(n_steps, auction, lead_index, handbidding[b_miss_rows], vuln, models, models.n_cards_bidding)
+            p_hcp, p_shp = binfo_model.pred_fun(A)
+            b_computed = np.empty((len(b_miss_rows), 15), dtype=np.float16)
+            b_computed[:, :3] = p_hcp.reshape((-1, n_steps, 3))[:, -1, :].reshape((-1, 3))
+            b_computed[:, 3:] = p_shp.reshape((-1, n_steps, 12))[:, -1, :].reshape((-1, 12))
+            for idx, bm_pos in b_miss_targets:
+                b[idx] = b_computed[bm_pos]
+            with self._cache_lock:
+                binfo_cache = self._get_ctx_cache(self._binfo_batch_cache, binfo_ctx_key, self._binfo_batch_max_ctx)
+                room = self._binfo_batch_max_hands - len(binfo_cache)
+                if room > 0:
+                    limit = min(room, len(b_miss_keys))
+                    for k_i in range(limit):
+                        binfo_cache[b_miss_keys[k_i]] = b_computed[k_i].copy()
+
+        lead_softmax = lead_model.pred_fun(x, b)
+
         if self.lead_accept_threshold_suit:
-            # Sum probabilities per suit using vectorized reshape
-            # lead_softmax shape: (n_samples, 4*cards_per_suit) → reshape to (n_samples, 4, cards_per_suit) → sum
             quartile_probabilities = lead_softmax.reshape(lead_softmax.shape[0], 4, -1).sum(axis=2)
             if self.verbose:
                 print(quartile_probabilities)
-            return quartile_probabilities[:,opening_lead_card // cards_in_suit]
-        
-        if self.lead_accept_threshold_honors:
-            # Reduce each suit: keep first 5 cards, sum remaining into 1 → 6 per suit, 24 total
-            # Vectorized: reshape to (n_samples, 4, cards_per_suit), slice and sum
-            n_samples = lead_softmax.shape[0]
+            miss_scores = quartile_probabilities[:, opening_lead_card // cards_in_suit]
+        elif self.lead_accept_threshold_honors:
             cards_per_suit = lead_softmax.shape[1] // 4
-            reshaped = lead_softmax.reshape(n_samples, 4, cards_per_suit)
-            first5 = reshaped[:, :, :5]                                    # (n_samples, 4, 5)
-            sum_rest = reshaped[:, :, 5:].sum(axis=2, keepdims=True)       # (n_samples, 4, 1)
-            reduced_data = np.concatenate([first5, sum_rest], axis=2).reshape(n_samples, -1)  # (n_samples, 24)
+            reshaped = lead_softmax.reshape(n_miss, 4, cards_per_suit)
+            first5 = reshaped[:, :, :5]
+            sum_rest = reshaped[:, :, 5:].sum(axis=2, keepdims=True)
+            reduced_data = np.concatenate([first5, sum_rest], axis=2).reshape(n_miss, -1)
             new_lead_index = (opening_lead_card // cards_in_suit) * 6 + min(opening_lead_card % cards_in_suit, 5)
-            return reduced_data[:, new_lead_index]
+            miss_scores = reduced_data[:, new_lead_index]
+        else:
+            miss_scores = lead_softmax[:, opening_lead_card]
 
-        return lead_softmax[:, opening_lead_card]
+        for idx, m_pos in miss_targets:
+            out_scores[idx] = miss_scores[m_pos]
+
+        with self._cache_lock:
+            lead_cache = self._get_ctx_cache(self._lead_scores_cache, lead_ctx_key, self._lead_scores_max_ctx)
+            room = self._lead_scores_max_hands - len(lead_cache)
+            if room > 0:
+                limit = min(room, len(miss_keys))
+                for k_i in range(limit):
+                    lead_cache[miss_keys[k_i]] = float(miss_scores[k_i])
+
+        return out_scores
 
     def get_bid_scores(self, nesw_i, partner, auction, vuln, sample_hands, models):
         n_steps = binary.calculate_step_bidding(auction)
@@ -1100,27 +1267,9 @@ class Sample:
         else:
             handbidding = sample_hands
 
-
-        A = binary.get_auction_binary_sampling(n_steps, auction, nesw_i, handbidding, vuln, models, models.n_cards_bidding)
-
-        X = np.zeros((sample_hands.shape[0], n_steps, A.shape[-1]), dtype=np.float16)
-        X[:, :, :] = A
-
         actual_bids, _ = bidding.get_bid_ids(auction, nesw_i, n_steps)
-        if partner:
-            sample_bids, _ = models.bidder_model.pred_fun_seq(X)
-        else:
-            sample_bids, _ = models.opponent_model.pred_fun_seq(X)
-
-        sample_bids = sample_bids.reshape((sample_hands.shape[0], n_steps, -1))
-        min_scores = np.ones(sample_hands.shape[0], dtype=np.float32)
-
-        # We check the bid for each bidding round
-        for i in range(n_steps):
-            if actual_bids[i] not in (bidding.BID2ID['PAD_START'], bidding.BID2ID['PAD_END']):
-                # Consider adding more trust in the first bidding rounds by multiplying with bidding round
-                min_scores = np.minimum(min_scores, sample_bids[:, i, actual_bids[i]])
-        return min_scores
+        model = models.bidder_model if partner else models.opponent_model
+        return self._score_bidding_hands_24(nesw_i, model, auction, vuln, handbidding, actual_bids, n_steps, models)
     
     def required_samples(self, X, max_samples, confidence=0.9999):
         """Compute the number of samples needed to see all X combinations with a given confidence."""
@@ -1589,13 +1738,7 @@ class Sample:
         n_steps = binary.calculate_step_bidding_info(auction)
         cards_in_suit = models.n_cards_play // 4
 
-        A = binary.get_auction_binary_sampling(n_steps, auction, known_nesw, hand, vuln, models, models.n_cards_bidding)
-
-        p_hcp, p_shp = models.binfo_model.pred_fun(A)
-
-        # Only take the result from the latest bidding round
-        p_hcp = p_hcp.reshape((-1, n_steps, 3))[:, -1, :]
-        p_shp = p_shp.reshape((-1, n_steps, 12))[:, -1, :]
+        p_hcp, p_shp = binary.predict_binfo_single_cached(n_steps, auction, known_nesw, hand, vuln, models)
 
         def f_trans_hcp(x): return 4 * x + 10
         def f_trans_shp(x): return 1.75 * x + 3.25

@@ -1,5 +1,60 @@
+from collections import OrderedDict
+from threading import Lock
 import numpy as np
 from bidding import bidding
+
+_BINFO_SINGLE_CACHE = OrderedDict()
+_BINFO_SINGLE_CACHE_MAX = 2048
+_BINFO_SINGLE_LOCK = Lock()
+
+
+def predict_binfo_single_cached(n_steps, auction, nesw_i, hand, vuln, models):
+    """Exact LRU-cached single-hand binfo_model prediction.
+
+    Returns (p_hcp_last, p_shp_last) with shapes (1, 3) and (1, 12), matching
+    p_hcp.reshape((-1, n_steps, 3))[:, -1, :] and p_shp.reshape((-1, n_steps, 12))[:, -1, :].
+    """
+    hand_arr = np.asarray(hand)
+    if hand_arr.shape[0] != 1:
+        A = get_auction_binary_sampling(n_steps, auction, nesw_i, hand_arr, vuln, models, models.n_cards_bidding)
+        p_hcp, p_shp = models.binfo_model.pred_fun(A)
+        return (
+            p_hcp.reshape((-1, n_steps, 3))[:, -1, :],
+            p_shp.reshape((-1, n_steps, 12))[:, -1, :],
+        )
+
+    hand_bytes = np.ascontiguousarray(hand_arr, dtype=np.int8).tobytes()
+    key = (
+        n_steps,
+        tuple(auction),
+        int(nesw_i),
+        hand_bytes,
+        bool(vuln[0]),
+        bool(vuln[1]),
+        models.model_version,
+        models.ns,
+        models.ew,
+        models.n_cards_bidding,
+        id(models.binfo_model),
+    )
+    with _BINFO_SINGLE_LOCK:
+        cached = _BINFO_SINGLE_CACHE.get(key)
+        if cached is not None:
+            _BINFO_SINGLE_CACHE.move_to_end(key)
+            return cached[0].copy(), cached[1].copy()
+
+    A = get_auction_binary_sampling(n_steps, auction, nesw_i, hand_arr, vuln, models, models.n_cards_bidding)
+    p_hcp, p_shp = models.binfo_model.pred_fun(A)
+    p_hcp_last = p_hcp.reshape((-1, n_steps, 3))[:, -1, :].copy()
+    p_shp_last = p_shp.reshape((-1, n_steps, 12))[:, -1, :].copy()
+
+    with _BINFO_SINGLE_LOCK:
+        _BINFO_SINGLE_CACHE[key] = (p_hcp_last, p_shp_last)
+        _BINFO_SINGLE_CACHE.move_to_end(key)
+        while len(_BINFO_SINGLE_CACHE) > _BINFO_SINGLE_CACHE_MAX:
+            _BINFO_SINGLE_CACHE.popitem(last=False)
+
+    return p_hcp_last.copy(), p_shp_last.copy()
 
 # input
 #   0:32  player hand
@@ -465,20 +520,17 @@ def get_auction_binary_for_lead(auction, handbidding, handplay, vuln, dealer, mo
     return x.reshape((1, -1)), bidding_info
 
 def get_shape_for_lead(auction, hand, vuln, contract, models, n_cards):
-    b = np.zeros(15)
     decl_index = bidding.get_decl_i(contract)
     lead_index = (decl_index + 1) % 4
     n_steps = calculate_step_bidding_info(auction)
 
-    A = get_auction_binary_sampling(n_steps, auction, lead_index, hand, vuln, models, models.n_cards_bidding)
-
-    p_hcp, p_shp = models.binfo_model.pred_fun(A)
+    p_hcp_last, p_shp_last = predict_binfo_single_cached(n_steps, auction, lead_index, hand, vuln, models)
 
     # Create b as a float16 array from the start
     b = np.zeros(15, dtype=np.float16)
 
-    b[:3] = p_hcp.reshape((-1, n_steps, 3))[:, -1, :].reshape(3)
-    b[3:] = p_shp.reshape((-1, n_steps, 12))[:, -1, :].reshape(12)
+    b[:3] = p_hcp_last.reshape(3)
+    b[3:] = p_shp_last.reshape(12)
     b = b.reshape((1, -1))
     return b
 
