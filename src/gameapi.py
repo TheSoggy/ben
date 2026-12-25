@@ -825,6 +825,16 @@ def init_worker_runtime():
             models.ace_use_declaring = False
             models.ace_use_defending = False
 
+    if getattr(models, 'cardbot', None) is not None:
+        cb_cfg = models.cardbot.cfg
+        sides = [s for s in ('declaring', 'defending', 'lead') if getattr(models, f'cardbot_use_{s}', False)]
+        print(
+            f"Cardbot enabled. Sides={','.join(sides) or 'none'} "
+            f"worlds={cb_cfg.worlds} pool={cb_cfg.pool} "
+            f"play_w=(decl={cb_cfg.effective_play_weight(True)},def={cb_cfg.effective_play_weight(False)}) "
+            f"lead_w=(decl={cb_cfg.effective_lead_weight(True)},def={cb_cfg.effective_lead_weight(False)})"
+        )
+
     from ddsolver.ddssolver import DDSSolver
     env_dds_threads = os.environ.get("BEN_DDS_MAX_THREADS")
     if env_dds_threads is not None and env_dds_threads != "":

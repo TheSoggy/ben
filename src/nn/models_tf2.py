@@ -266,6 +266,21 @@ class Models:
         self.suppress_warnings = suppress_warnings
         self.reward_lead_partner_suit = reward_lead_partner_suit
         self.trump_lead_penalty = trump_lead_penalty
+        # Cardbot (pure-ONNX play backend): OFF by default; populated in from_conf() when enabled
+        self.cardbot_use_declaring = False
+        self.cardbot_use_defending = False
+        self.cardbot_use_lead = False
+        self.cardbot_own_pick = False
+        self.cardbot_start_trick = 1
+        self.cardbot_stop_trick = 13
+        self.cardbot_ben_dd_declaring = False
+        self.cardbot_ben_dd_defending = False
+        self.cardbot_weight = 0.5
+        self.cardbot_lead_carding = True
+        self.cardbot_play_reward_threshold_NN = None
+        self.cardbot_sides = {'declaring': False, 'defending': False, 'lead': False}
+        self.use_cardbot = False
+        self.cardbot = None
 
     @property
     def contract_model(self):
@@ -843,6 +858,73 @@ class Models:
         result.drop_contradicting_late_layouts = conf.getboolean('cardplay', 'drop_contradicting_late_layouts', fallback=False)
         result.lose_trick_early_from_trick = conf.getint('cardplay', 'lose_trick_early_from_trick', fallback=0)
         result.suitc_fix_dummy_swap = conf.getboolean('cardplay', 'suitc_fix_dummy_swap', fallback=False)
+
+        # Cardbot (bridge-bot / cardbot-framework): pure-ONNX card-play backend, OFF by default.
+        # Only constructed here inside Models.from_conf() (post-fork in init_worker_runtime()).
+        legacy_cb = conf.getboolean('cardbot', 'use_cardbot', fallback=False)
+        result.cardbot_use_declaring = conf.getboolean('cardbot', 'cardbot_use_declaring', fallback=legacy_cb)
+        result.cardbot_use_defending = conf.getboolean('cardbot', 'cardbot_use_defending', fallback=legacy_cb)
+        result.cardbot_use_lead = conf.getboolean('cardbot', 'cardbot_use_lead', fallback=legacy_cb)
+        result.cardbot_own_pick = conf.getboolean('cardbot', 'cardbot_own_pick', fallback=legacy_cb)
+        result.cardbot_start_trick = conf.getint('cardbot', 'cardbot_start_trick', fallback=1)
+        result.cardbot_stop_trick = conf.getint('cardbot', 'cardbot_stop_trick', fallback=13)
+        result.cardbot_ben_dd_declaring = conf.getboolean('cardbot', 'cardbot_ben_dd_declaring', fallback=False)
+        result.cardbot_ben_dd_defending = conf.getboolean('cardbot', 'cardbot_ben_dd_defending', fallback=False)
+        result.cardbot_weight = conf.getfloat('cardbot', 'cardbot_weight', fallback=0.5)
+        result.cardbot_lead_carding = conf.getboolean('cardbot', 'cardbot_lead_carding', fallback=True)
+        result.cardbot_play_reward_threshold_NN = (
+            conf.getfloat('cardbot', 'play_reward_threshold_NN')
+            if conf.has_option('cardbot', 'play_reward_threshold_NN') else None
+        )
+        if result.cardbot_own_pick and (result.cardbot_ben_dd_declaring or result.cardbot_ben_dd_defending):
+            raise ValueError("[cardbot] cardbot_own_pick cannot be blended with BEN's DD: set cardbot_ben_dd_declaring/defending = False")
+        result.cardbot_sides = {side: getattr(result, f'cardbot_use_{side}') for side in ('declaring', 'defending', 'lead')}
+        if not conf.getboolean('cardbot', 'cardbot_default', fallback=True):
+            for side in result.cardbot_sides:
+                setattr(result, f'cardbot_use_{side}', False)
+        for side in ('declaring', 'defending'):
+            if getattr(result, f'cardbot_use_{side}') and (getattr(result, f'pimc_use_{side}') or getattr(result, f'ace_use_{side}')):
+                raise ValueError(f"[cardbot] cardbot_use_{side} and PIMC/ACE {side} are both on: turn one off")
+        result.use_cardbot = result.cardbot_use_declaring or result.cardbot_use_defending or result.cardbot_use_lead
+        result.cardbot = None
+        if any(result.cardbot_sides.values()):
+            from cardbot import CardbotConfig, CardbotEngine
+            cb_cfg = CardbotConfig(
+                fast_suit=conf.get('cardbot', 'fast_suit', fallback='models/onnx/cardbot_v3_fast_suit.onnx'),
+                fast_nt=conf.get('cardbot', 'fast_nt', fallback='models/onnx/cardbot_v3_fast_nt.onnx'),
+                belief_suit=conf.get('cardbot', 'belief_suit', fallback='models/onnx/cardbot_v3_belief_suit.onnx'),
+                belief_nt=conf.get('cardbot', 'belief_nt', fallback='models/onnx/cardbot_v3_belief_nt.onnx'),
+                worlds=conf.getint('cardbot', 'worlds', fallback=200),
+                pool=conf.getint('cardbot', 'pool', fallback=6),
+                lead_pool=conf.getint('cardbot', 'lead_pool', fallback=0),
+                lead_belief_temp=conf.getfloat('cardbot', 'lead_belief_temp', fallback=0.0),
+                pip_pool=conf.get('cardbot', 'pip_pool', fallback='sum').strip(),
+                auc_weight=conf.getfloat('cardbot', 'auc_weight', fallback=0.45),
+                auc_weight_opponents=(conf.getfloat('cardbot', 'auc_weight_opponents')
+                                      if conf.has_option('cardbot', 'auc_weight_opponents') else None),
+                mask_bidinfo=conf.get('cardbot', 'mask_bidinfo', fallback='off'),
+                belief_weight=conf.getfloat('cardbot', 'belief_weight', fallback=0.25),
+                play_weight=conf.getfloat('cardbot', 'play_weight', fallback=0.5),
+                play_weight_declaring=(conf.getfloat('cardbot', 'play_weight_declaring')
+                                       if conf.has_option('cardbot', 'play_weight_declaring') else None),
+                play_weight_defending=(conf.getfloat('cardbot', 'play_weight_defending')
+                                       if conf.has_option('cardbot', 'play_weight_defending') else None),
+                play_floor=conf.getfloat('cardbot', 'play_floor', fallback=1e-3),
+                fourth_hand_logic=conf.getboolean('cardbot', 'fourth_hand_logic', fallback=False),
+                lead_weight=conf.getfloat('cardbot', 'lead_weight', fallback=0.0),
+                lead_weight_declaring=(conf.getfloat('cardbot', 'lead_weight_declaring')
+                                       if conf.has_option('cardbot', 'lead_weight_declaring') else None),
+                lead_weight_defending=(conf.getfloat('cardbot', 'lead_weight_defending')
+                                       if conf.has_option('cardbot', 'lead_weight_defending') else None),
+                lead_floor=conf.getfloat('cardbot', 'lead_floor', fallback=1e-3),
+                suit_belief_temp=conf.getfloat('cardbot', 'suit_belief_temp', fallback=2.0),
+                nt_belief_temp=conf.getfloat('cardbot', 'nt_belief_temp', fallback=1.0),
+                policy_blend=conf.getfloat('cardbot', 'policy_blend', fallback=0.04),
+                overrule_z=conf.getfloat('cardbot', 'overrule_z', fallback=-1.0),
+                overrule_margin=conf.getfloat('cardbot', 'overrule_margin', fallback=0.05),
+                ort_threads=conf.getint('cardbot', 'ort_threads', fallback=1),
+            )
+            result.cardbot = CardbotEngine(cb_cfg, base_path=base_path)
         return result
 
     @property

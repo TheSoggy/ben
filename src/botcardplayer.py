@@ -6,6 +6,7 @@ import numpy as np
 import binary
 import deck52
 import calculate
+import cardscoring
 import scoring
 
 from claim import Claimer
@@ -14,6 +15,7 @@ from bidding import bidding
 
 import carding
 from alphamju.alphamju import alphamju
+from cardbot.role import cardbot_role
 from util import hand_to_str, follow_suit, calculate_seed, symbols
 from colorama import Fore, init
 from nn.timing import ModelTimer
@@ -182,6 +184,11 @@ class CardPlayer:
         self.pimc.set_shape_constraints(min_values1, max_values1, min_values3, max_values3, quality)
 
     def check_pimc_constraints(self, trick_i, players_states, quality):
+        if cardbot_role(self.models, self.player_i, trick_i) is not None:
+            # Cardbot plays this card; PIMC/ACE are not used for this side
+            self.pimc_declaring = False
+            self.pimc_defending = False
+            return
         # If we are declarer and PIMC/ACE enabled - use PIMC/ACE
         # ACE settings take priority if enabled
         ace_declaring = getattr(self.models, 'ace_use_declaring', False)
@@ -334,7 +341,140 @@ class CardPlayer:
 
         return None, card_resp_alphamju
 
+    def cardbot_play_check(self, trick_i, leader_i, current_trick52, tricks52):
+        """A play_check for cardbot: how well the cards the hidden hands have played fit each world.
+
+        Scores cardbot's worlds with BEN's card play models (validate_play_until_now) and logical
+        check of unplayed honours (validate_logical_play).
+        """
+        if trick_i == 0:
+            return None
+        hidden_1_i, hidden_2_i = [(3, 2), (0, 2), (0, 3), (2, 0)][self.player_i]
+        declarer_nesw = "NESW".index(self.contract[-1])
+        n_rows = trick_i + 1
+        c32 = deck52.card52to32
+
+        tricks = []
+        leader = 0
+        for trick in tricks52[:trick_i]:
+            tricks.append((leader, list(trick)))
+            leader = (leader + deck52.get_trick_winner_i(trick, (self.strain_i - 1) % 5)) % 4
+        tricks.append((leader_i, list(current_trick52)))
+        player_cards_played = [[] for _ in range(4)]
+        for ld, trick in tricks[:trick_i]:
+            for pos, card in enumerate(trick):
+                player_cards_played[(ld + pos) % 4].append(c32(card))
+        current_trick = [c32(c) for c in current_trick52]
+
+        played_from = np.zeros((4, n_rows, 32), dtype=np.int16)
+        for t in range(n_rows):
+            for ld, trick in tricks[t:]:
+                for pos, card in enumerate(trick):
+                    played_from[(ld + pos) % 4, t, c32(card)] += 1
+        dummy_now = np.zeros(32, dtype=np.int16)
+        dummy_src = self.hand52 if self.player_i == 1 else self.public52
+        for card in np.flatnonzero(dummy_src):
+            dummy_now[c32(int(card))] += int(dummy_src[card])
+
+        templates = {}
+        for p in (hidden_1_i, hidden_2_i):
+            tpl = np.zeros((n_rows, 298), dtype=np.int16)
+            for t in range(n_rows):
+                ld, trick = tricks[t]
+                tpl[t, 32:64] = dummy_now + played_from[1, t]
+                for pos, card in enumerate(trick):
+                    i = (ld + pos) % 4
+                    if (i - ld) % 4 >= (p - ld) % 4:
+                        break
+                    if i == 1:
+                        tpl[t, 32 + c32(card)] -= 1
+                    tpl[t, 192 + (3 - (p - i) % 4) * 32 + c32(card)] = 1
+                if t > 0:
+                    pld, ptrick = tricks[t - 1]
+                    for pos, card in enumerate(ptrick):
+                        tpl[t, 64 + pos * 32 + c32(card)] = 1
+                    tpl[t, 288 + pld] = 1
+                tpl[t, 292] = self.level
+                tpl[t, 293 + self.strain_i] = 1
+            templates[p] = tpl
+        from cardbot.encoder import cb_card_to_ben
+
+        def check(worlds):
+            n = len(worlds)
+            states = [np.zeros((n, n_rows, 298), dtype=np.int8) for _ in range(4)]
+            for p, tpl in templates.items():
+                seat = (declarer_nesw + 1 + p) & 3
+                hands = np.zeros((n, 32), dtype=np.int16)
+                for wi, w in enumerate(worlds):
+                    m = w[seat]
+                    while m:
+                        lsb = m & -m
+                        hands[wi, c32(cb_card_to_ben(lsb.bit_length() - 1))] += 1
+                        m ^= lsb
+                states[p][:, :, :32] = (hands[:, None, :] + played_from[p][None, :, :]).astype(np.int8)
+                states[p][:, :, 32:] = tpl[None, :, 32:].astype(np.int8)
+            ones = np.ones(n, dtype=np.float32)
+            play_cache = {}
+            scores = self.sampler.validate_play_until_now(self.player_i, trick_i, current_trick, leader_i, player_cards_played, hidden_1_i, hidden_2_i, states, ones, self.models, self.contract, ones, play_cache)[4]
+            if trick_i >= self.sampler.check_remaining_cards:
+                scores = scores * self.sampler.validate_logical_play(self.player_i, trick_i, current_trick, leader_i, player_cards_played, hidden_1_i, hidden_2_i, states, self.models, self.contract, play_cache)
+            if self.verbose:
+                print(f"Cardbot play check: {n} worlds, scores min {float(np.min(scores)):.4f} max {float(np.max(scores)):.4f}")
+                print(f"Cardbot play check scores: [{', '.join(f'{x:.4f}' for x in np.asarray(scores)[:20])}{' ]' if n <= 20 else '...]'}")
+            return scores
+
+        return check
+
+    def score_dd_solved(self, dd_solved, probabilities_list, use_probability, weighted_make=False):
+        """Score DD results as IMPs/MP via shared cardscoring helper."""
+        return cardscoring.score_dd_solved(
+            dd_solved, probabilities_list, use_probability,
+            contract=self.contract, player_i=self.player_i, n_tricks_taken=self.n_tricks_taken,
+            score_by_tricks_taken=self.score_by_tricks_taken, matchpoint=self.models.matchpoint,
+            use_real_imp_or_mp=self.models.use_real_imp_or_mp, dds=self.dds,
+            weighted_make=weighted_make, verbose=self.verbose,
+        )
+
+    def play_card_cardbot(self, role, trick_i, leader_i, current_trick52, tricks52, players_states, quality, probability_of_occurence, shown_out_suits, play_status):
+        """Cardbot as a play engine: its own worlds, scored by BEN as IMPs or matchpoints."""
+        declaring = self.player_i in (1, 3)
+        eff_play_w = self.models.cardbot.cfg.effective_play_weight(declaring)
+        play_check = self.cardbot_play_check(trick_i, leader_i, current_trick52, tricks52) if eff_play_w > 0.0 else None
+        with ModelTimer.time_call('cardbot'):
+            ev = self.models.cardbot.evaluate_play(
+                self, current_trick52, tricks52,
+                play_check=play_check,
+                matchpoint=bool(self.models.matchpoint),
+            )
+        if ev.fallback is not None:
+            return ev.fallback
+        # Cardbot's worlds are far from equally likely: always weigh them, the making chance too
+        cardbot_cards, claims = self.score_dd_solved(ev.dd_solved, ev.weights, True, weighted_make=True)
+        if self.verbose:
+            print("Cardbot result:")
+            print("\n".join(f"{Card.from_code(k)}: {v}" for k, v in cardbot_cards.items()))
+        if role == 'alone':
+            card_scores_nn = self.models.cardbot.fast_scores_nn(ev, self.models.n_cards_play)
+        else:
+            card_scores_nn = self.next_card_softmax(trick_i)
+        samples = self.models.cardbot.review_samples(ev, self.sample_hands_for_review)
+        if role == 'blend':
+            dd_resp_cards, claims = self.get_cards_dd_evaluation(trick_i, leader_i, tricks52, current_trick52, players_states, probability_of_occurence, quality)
+            merged = self.merge_candidate_cards(cardbot_cards, dd_resp_cards, "Cardbot", self.models.cardbot_weight, quality)
+            engine = "Cardbot-BEN"
+        else:
+            merged = {card: (*values[:3], f"Cardbot|{values[0]:.2f} {values[1]:.2f} {values[2]:.2f}") for card, values in cardbot_cards.items()}
+            quality = ev.quality
+            engine = "Cardbot"
+        play_reward_threshold_NN = getattr(self.models, 'cardbot_play_reward_threshold_NN', None)
+        return self.pick_card_after_pimc_eval(trick_i, leader_i, current_trick52, tricks52, players_states, merged, None, quality, samples, play_status, self.missing_cards, claims, shown_out_suits, card_scores_nn, engine=engine, play_reward_threshold_NN=play_reward_threshold_NN)
+
     def play_card(self, trick_i, leader_i, current_trick52, tricks52, players_states, worlds, bidding_scores, quality, probability_of_occurence, shown_out_suits, play_status, lead_scores, play_scores, logical_play_scores, discard_scores, features):
+        role = cardbot_role(self.models, self.player_i, trick_i)
+        if role == 'own':
+            return self.models.cardbot.play_card(self, trick_i, leader_i, current_trick52, tricks52, matchpoint=bool(self.models.matchpoint))
+        if role is not None:
+            return self.play_card_cardbot(role, trick_i, leader_i, current_trick52, tricks52, players_states, quality, probability_of_occurence, shown_out_suits, play_status)
         #print(f'{Fore.YELLOW}Play card for player {self.player_i}{Fore.RESET}')
         t_start = time.time()
         samples = []
@@ -899,7 +1039,9 @@ class CardPlayer:
             print("Trump adjust", trump_adjust)
         return trump_adjust
 
-    def pick_card_after_pimc_eval(self, trick_i, leader_i, current_trick, tricks52,  players_states, card_dd, bidding_scores, quality, samples, play_status, missing_cards, claim, shown_out_suits, card_scores_nn):
+    def pick_card_after_pimc_eval(self, trick_i, leader_i, current_trick, tricks52,  players_states, card_dd, bidding_scores, quality, samples, play_status, missing_cards, claim, shown_out_suits, card_scores_nn, engine=None, play_reward_threshold_NN=None):
+        if play_reward_threshold_NN is None:
+            play_reward_threshold_NN = self.models.play_reward_threshold_NN
         bad_play = []
         claim_cards, claim_tricks = claim
         if claim_cards :
@@ -953,14 +1095,14 @@ class CardPlayer:
                 # Ignore cards not suggested by the NN
                 if insta_score < self.models.pimc_trust_NN:
                     continue
-                if insta_score > self.models.play_reward_threshold_NN and self.models.play_reward_threshold_NN > 0:
+                if insta_score > play_reward_threshold_NN and play_reward_threshold_NN > 0:
                     if self.models.matchpoint:
                         adjust_card += round(insta_score * self.models.play_reward_threshold_NN_factor_MP,2)
                     else:
                         adjust_card += round(insta_score * self.models.play_reward_threshold_NN_factor_IMP,2)
-                # When sampling quality is low, boost NN influence since DD results are unreliable
+                # When sampling quality is low, boost NN influence since DD results are unreliable (PIMC/BEN only)
                 low_q_factor = getattr(self.models, 'low_quality_nn_factor', 10.0)
-                if low_q_factor > 0 and quality < self.models.pimc_bidding_quality and insta_score > 0.1:
+                if engine is None and low_q_factor > 0 and quality < self.models.pimc_bidding_quality and insta_score > 0.1:
                     nn_boost = round(insta_score * low_q_factor, 2)
                     adjust_card += nn_boost
             else:
@@ -1001,7 +1143,9 @@ class CardPlayer:
             for i in range(len(candidate_cards)):
                 print(candidate_cards[i].card, f"{candidate_cards[i].insta_score:.3f}", candidate_cards[i].expected_tricks_dd, round(5 * candidate_cards[i].p_make_contract, 1), int(candidate_cards[i].expected_tricks_dd * 10) / 10)
 
-        if self.models.matchpoint:
+        if engine is not None:
+            who = f"{engine}-{'MP' if self.models.matchpoint else 'IMP'}"
+        elif self.models.matchpoint:
             if self.models.pimc_ben_dd_declaring or self.models.pimc_ben_dd_defending:
                 who = "PIMC-BEN-MP"
             else:

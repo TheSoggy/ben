@@ -5,10 +5,12 @@ import numpy as np
 import binary
 import deck52
 import calculate
+import cardscoring
 import scoring
 
 from objects import Card, CardResp, CandidateCard
 from bidding import bidding
+from nn.timing import ModelTimer
 
 import carding
 from util import hand_to_str, expected_tricks_sd, p_defeat_contract, follow_suit, calculate_seed
@@ -101,7 +103,47 @@ class BotLead:
         print(b)
         print("=" * 50)
 
+    def _opening_lead_suit_adjust(self, auction, contract):
+        return cardscoring.opening_lead_suit_adjust(
+            self.seat, self.hand_str, auction, contract,
+            self.models.reward_lead_partner_suit, self.models.trump_lead_penalty,
+        )
+
+    def _find_opening_lead_cardbot(self, auction):
+        """Cardbot's solved opening-lead worlds scored by BEN for IMPs or matchpoints."""
+        with ModelTimer.time_call('cardbot'):
+            ev = self.models.cardbot.evaluate_lead(self, auction, matchpoint=bool(self.models.matchpoint))
+        if ev.fallback is not None:
+            return ev.fallback
+
+        contract = bidding.get_contract(auction)
+        suit_adjust = self._opening_lead_suit_adjust(auction, contract)
+        candidate_cards, who = cardscoring.score_cardbot_lead(ev, contract, self.vuln, self.models.matchpoint, suit_adjust)
+
+        # Cardbot picks the suit; BEN's lead conventions pick the card within it
+        lead52 = candidate_cards[0].card.code()
+        if getattr(self.models, 'cardbot_lead_carding', True):
+            carded52 = carding.select_lead_card_in_suit(self.hand52, lead52, self.get_random_generator(), contract, self.models, self.verbose)
+            if carded52 != lead52:
+                who += "+carding"
+            lead52 = carded52
+
+        return CardResp(
+            card=Card.from_code(int(lead52)),
+            candidates=candidate_cards,
+            samples=self.models.cardbot.review_samples(ev, getattr(self.models, "sample_hands_for_review", 20)),
+            shape=-1,
+            hcp=-1,
+            quality=ev.quality,
+            who=who,
+            claim=-1,
+        )
+
     def find_opening_lead(self, auction, aceking):
+        if getattr(self.models, 'cardbot_use_lead', False) and getattr(self.models, 'cardbot', None) is not None:
+            if getattr(self.models, 'cardbot_own_pick', False):
+                return self.models.cardbot.find_opening_lead(self, auction, aceking, matchpoint=bool(self.models.matchpoint))
+            return self._find_opening_lead_cardbot(auction)
         # Validate input
         # We should check that auction match, that we are on lead
         t_start = time.time()
