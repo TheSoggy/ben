@@ -56,9 +56,10 @@ ENV LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libjemalloc.so.2
 # Ben configuration via env vars (used by gunicorn.conf.py and gameapi.py argparse defaults)
 ENV BEN_HOST=0.0.0.0
 ENV BEN_PORT=8085
-ENV BEN_CONFIG=config/bridgearena_api.conf
+ENV BEN_CONFIG=config/bridgearena_api_onnx_v2.conf
 ENV BEN_WORKERS=16
 ENV BEN_NOLIMIT=True
+ENV BEN_OFFLOAD_PLAY=1
 
 # --- Layer order: least-changing first for best cache hits ---
 
