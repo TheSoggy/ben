@@ -702,7 +702,7 @@ class Models:
         if verbose:
             print(f"loaded {len(player_models)} player models")
 
-        return cls(
+        result = cls(
             name=name,
             tf_version=tf_version,
             model_version=model_version,
@@ -838,6 +838,12 @@ class Models:
             play_verbose=play_verbose,
             bidding_verbose=bidding_verbose
         )
+        # Strength-tuning ablation toggles (all default to exact 9b3284bb behavior)
+        result.low_quality_nn_factor = conf.getfloat('cardplay', 'low_quality_nn_factor', fallback=10.0)
+        result.drop_contradicting_late_layouts = conf.getboolean('cardplay', 'drop_contradicting_late_layouts', fallback=False)
+        result.lose_trick_early_from_trick = conf.getint('cardplay', 'lose_trick_early_from_trick', fallback=0)
+        result.suitc_fix_dummy_swap = conf.getboolean('cardplay', 'suitc_fix_dummy_swap', fallback=False)
+        return result
 
     @property
     def search_threshold(self):

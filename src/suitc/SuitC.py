@@ -200,8 +200,7 @@ class SuitCLib:
             print(f"Details size from C: {details_size.value}")
 
         if result != 0:
-            print("Error: " + result)
-            sys.exit(1)
+            raise RuntimeError(f"SuitC returned error code {result} for input: {input_str}")
         # To get the string values from the buffers:
         # The C code wrote into actual_output_buffer and actual_details_buffer
         # via the pointers.

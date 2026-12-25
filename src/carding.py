@@ -194,15 +194,20 @@ def select_right_card_for_play(candidate_cards, rng, contract, models, hand_str,
 
                     entries = count_entries(hand_str, interesting_suit, played_cards, contract[1])
 
-                    # SuitC convention: North = leader. Swap hands if declarer is on lead.
-                    if player_i == 3:
-                        # Declarer leads: declarer = North (leader), dummy = South
+                    if getattr(models, 'suitc_fix_dummy_swap', False):
+                        # Upstream fix: acting hand (hand_str -> suits_south) is always leader
                         suitc_north = suits_south
                         suitc_south = suits_north
                     else:
-                        # Dummy leads: dummy = North (leader), declarer = South
-                        suitc_north = suits_north
-                        suitc_south = suits_south
+                        # SuitC convention: North = leader. Swap hands if declarer is on lead.
+                        if player_i == 3:
+                            # Declarer leads: declarer = North (leader), dummy = South
+                            suitc_north = suits_south
+                            suitc_south = suits_north
+                        else:
+                            # Dummy leads: dummy = North (leader), declarer = South
+                            suitc_north = suits_north
+                            suitc_south = suits_south
 
                     # We need to find if playing safe should be needed. Currently we select the card with the highest expected score
                     try:
