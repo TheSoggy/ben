@@ -13,9 +13,35 @@ from nn.timing import ModelTimer
 from ddsolver.ddsrecorder import DDSRecorder
 
 _DDS_SUBPROCESS = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'dds_subprocess.py')
-_DDS_USE_SUBPROCESS = sys.platform == 'darwin'  # Only needed on macOS where DDS crashes
+_DDS_USE_SUBPROCESS = sys.platform == 'darwin'  # Only needed on macOS where legacy libdds crashes
 
 init()
+
+
+def _choose_bsolver():
+    """Return the bridge-solver library path when enabled/available, else None (legacy libdds).
+
+    BEN_DDS=bsolver|bridge-solver forces bridge-solver (error if missing).
+    BEN_DDS=dds|dds3|libdds forces legacy libdds.
+    Default: use bridge-solver whenever bin/bsolver/<platform>-<arch>/<lib> exists.
+    """
+    forced = os.getenv("BEN_DDS", "").strip().lower()
+    if forced in ("dds", "dds3", "libdds"):
+        return None
+    if forced and forced not in ("bsolver", "bridge-solver"):
+        raise ImportError(f"BEN_DDS={forced!r}: use 'bsolver' or 'dds'")
+    try:
+        from ddsolver.bsolver import find_library
+        path = find_library()
+    except Exception:
+        path = None
+    if forced in ("bsolver", "bridge-solver") and path is None:
+        raise ImportError(
+            "BEN_DDS=bsolver, but no bridge-solver library was found under bin/bsolver/ "
+            "(or set BEN_BSOLVER_LIB)"
+        )
+    return path
+
 
 class DDSolver:
 
@@ -26,14 +52,23 @@ class DDSolver:
     # If 2 transport tables ignore trump
 
     def __init__(self, dds_mode=1, max_threads=0, verbose=False):
-        # The number of threads is automatically configured by DDS on Windows,
-        # taking into account the number of processor cores and available memory.
-        # On Linux/Mac, SetMaxThreads should always be called (0 = auto-configure).
-        dds.SetMaxThreads(max_threads)
         self.max_threads = max_threads
+        self.dds_mode = dds_mode
+        self._bs = None
+
+        bs_path = _choose_bsolver()
+        if bs_path is not None:
+            from ddsolver.bsolver import BridgeSolver
+            threads = max_threads if (max_threads and max_threads > 0) else (os.cpu_count() or 4)
+            self._bs = BridgeSolver(bs_path, threads)
+        else:
+            # The number of threads is automatically configured by DDS on Windows,
+            # taking into account the number of processor cores and available memory.
+            # On Linux/Mac, SetMaxThreads should always be called (0 = auto-configure).
+            dds.SetMaxThreads(max_threads)
+
         if verbose:
             sys.stderr.write(f"DDSolver being loaded version {self.version()} - dds mode {dds_mode} - max threads {max_threads}\n")
-        self.dds_mode = dds_mode
         # No-op unless --ddsrecord / BEN_DDS_RECORD asked for a recording. If the
         # entry point already opened one, this just labels it with the DDS build
         # actually in use. See ddsrecorder.py / ddsreplay.py.
@@ -41,6 +76,8 @@ class DDSolver:
                               threads=max_threads)
 
     def version(self):
+        if self._bs is not None:
+            return f"bridge-solver ({os.path.basename(self._bs.path)})"
         return dds.library_version()
     
     def calculatepar(self, hand, vuln, print_result=True):
@@ -53,6 +90,20 @@ class DDSolver:
             return result
 
     def _calculatepar_impl(self, hand, vuln, print_result=True):
+        # vulnerable
+        # 0: None 1: Both 2: NS 3: EW
+        v = 0
+        if vuln[0]: v = 2
+        if vuln[1]: v = 3
+        if vuln[0] and vuln[1]: v = 1
+
+        if self._bs is not None:
+            scores = self._bs.par("N:" + hand, v)
+            if print_result:
+                print("NS score: {}".format(scores[0]))
+                print("EW score: {}".format(scores[1]))
+            return int(scores[0].split()[1])
+
         tableDealPBN = dds.ddTableDealPBN()
         table = dds.ddTableResults()
         myTable = ctypes.pointer(table)
@@ -70,13 +121,6 @@ class DDSolver:
             raise Exception(error_message)
 
         pres = dds.parResults()
-
-        # vulnerable 
-        # 0: None 1: Both 2: NS 3: EW 
-        v = 0
-        if vuln[0]: v = 2
-        if vuln[1]: v = 3
-        if vuln[0] and vuln[1]: v = 1
 
         res = dds.Par(myTable, pres, v)
 
@@ -111,24 +155,28 @@ class DDSolver:
         remaining = sum(1 for c in pbn if c not in '. ')
         return (52 - remaining - len(current_trick)) // 4 + 1
 
-    def solve(self, strain_i, leader_i, current_trick, hands_pbn, solutions, purpose=""):
+    def solve(self, strain_i, leader_i, current_trick, hands_pbn, solutions, purpose="", leads=None):
         """Solve a batch of sampled hands with double-dummy.
+
+        leads (cards52) compares opening leads: hands_pbn[i] is solved after the lead of
+        leads[i % len(leads)], and current_trick is empty. One batch for all leads is faster
+        than one per lead, as the threads wait for the last deal of a batch only once.
 
         purpose is a short tag describing *why* DDS was invoked (e.g. "play",
         "claimcheck", "lead", "bid"). It is folded into the timing label so the
         MODEL TIMING SUMMARY separates, say, card-play evaluations from claim
         checks at the same trick instead of lumping them into one opaque count.
         """
-        trick = self._trick_number(hands_pbn, current_trick)
+        trick = self._trick_number(hands_pbn, leads[:1] if leads else current_trick)
         label = f'dds_solve_t{trick:02d}_{purpose}' if purpose else f'dds_solve_t{trick:02d}'
         with ModelTimer.time_call(label, items=len(hands_pbn)):
             t0 = time.perf_counter()
-            results = self.solve_helper(strain_i, leader_i, current_trick, hands_pbn, solutions)
+            results = self.solve_helper(strain_i, leader_i, current_trick, hands_pbn, solutions, leads=leads)
             elapsed_ms = (time.perf_counter() - t0) * 1000
 
         if DDSRecorder.enabled:
             DDSRecorder.record_solve(strain_i, leader_i, current_trick, hands_pbn,
-                                     solutions, purpose, trick, results, elapsed_ms)
+                                     solutions, purpose, trick, results, elapsed_ms, leads=leads)
 
         return results
 
@@ -179,32 +227,100 @@ class DDSolver:
                 return False, f"suit[{i}] total={st}"
         return True, None
 
-    def solve_helper(self, strain_i, leader_i, current_trick, hands_pbn, solutions):
+    def solve_helper(self, strain_i, leader_i, current_trick, hands_pbn, solutions, leads=None):
+        if self._bs is not None:
+            return self._solve_bsolver(strain_i, leader_i, current_trick, hands_pbn, solutions, leads=leads)
+
         # DDS's batch API takes at most MAXNOOFBOARDS deals per call: chunk the
-        # batch and merge. Chunking lives here (not in solve) so ddsreplay.py,
-        # which calls solve_helper directly with full recorded batches, behaves
-        # exactly like a live solve.
-        results = self._solve_chunk(strain_i, leader_i, current_trick, hands_pbn[:dds.MAXNOOFBOARDS], solutions)
-        i = dds.MAXNOOFBOARDS
+        # batch and merge. Keep leads of one layout aligned on chunk boundaries.
+        step = dds.MAXNOOFBOARDS - (dds.MAXNOOFBOARDS % len(leads)) if leads else dds.MAXNOOFBOARDS
+        results = self._solve_chunk(strain_i, leader_i, current_trick, hands_pbn[:step], solutions, leads=leads)
+        i = step
         while i < len(hands_pbn):
-            more_results = self._solve_chunk(strain_i, leader_i, current_trick, hands_pbn[i:i+dds.MAXNOOFBOARDS], solutions)
+            more_results = self._solve_chunk(strain_i, leader_i, current_trick, hands_pbn[i:i+step], solutions, leads=leads)
 
             for card, values in more_results.items():
                 results[card] = results[card] + values
 
-            i += dds.MAXNOOFBOARDS
+            i += step
 
         return results
 
-    def _solve_chunk(self, strain_i, leader_i, current_trick, hands_pbn, solutions):
+    def _solve_bsolver(self, strain_i, leader_i, current_trick, hands_pbn, solutions, leads=None):
+        card_rank = [0x4000, 0x2000, 0x1000, 0x0800, 0x0400, 0x0200, 0x0100, 0x0080, 0x0040, 0x0020, 0x0010, 0x0008, 0x0004]
+
+        valid_hands = []
+        valid_leads_idx = []
+        for idx, h in enumerate(hands_pbn):
+            ok, reason = self._validate_pbn(h)
+            if ok:
+                valid_hands.append(h)
+                valid_leads_idx.append(idx)
+            elif len(valid_hands) == 0 and idx - len(valid_hands) < 5:
+                sys.stderr.write(f"PBN rejected ({reason}): {h[:100]}\n")
+                sys.stderr.flush()
+        if not valid_hands:
+            print(f"{Fore.RED}All {len(hands_pbn)} PBN deals invalid, skipping DDS solve{Style.RESET_ALL}")
+            return {}
+        if len(valid_hands) < len(hands_pbn):
+            print(f"{Fore.YELLOW}Filtered {len(hands_pbn) - len(valid_hands)} invalid PBN deals{Style.RESET_ALL}")
+
+        trump = (strain_i - 1) % 5
+        trick_suit = [0, 0, 0]
+        trick_rank = [0, 0, 0]
+        for i in range(min(3, len(current_trick))):
+            trick_suit[i] = current_trick[i] // 13
+            trick_rank[i] = 14 - current_trick[i] % 13
+
+        lead_pairs = None
+        if leads:
+            if len(valid_hands) == len(hands_pbn):
+                lead_pairs = [(c // 13, 14 - c % 13) for c in leads]
+            else:
+                lead_pairs = [(leads[idx % len(leads)] // 13, 14 - leads[idx % len(leads)] % 13) for idx in valid_leads_idx]
+
+        solved_list = self._bs.solve_boards(
+            valid_hands, trump, leader_i, trick_suit, trick_rank, solutions, self.dds_mode, leads=lead_pairs
+        )
+
+        if solutions == 1:
+            card_results = {"max": [], "min": []}
+            for ft in solved_list:
+                scores = ft["score"]
+                card_results["max"].append(scores[0])
+                card_results["min"].append(scores[ft["cards"] - 1])
+            return card_results
+
+        card_results = {}
+        for ft in solved_list:
+            for i in range(ft["cards"]):
+                suit_i = ft["suit"][i]
+                card = suit_i * 13 + 14 - ft["rank"][i]
+                score = ft["score"][i]
+                if card not in card_results:
+                    card_results[card] = []
+                card_results[card].append(score)
+                eq_cards_encoded = ft["equals"][i]
+                if eq_cards_encoded:
+                    for k, rank_code in enumerate(card_rank):
+                        if rank_code & eq_cards_encoded:
+                            eq_card = suit_i * 13 + k
+                            if eq_card not in card_results:
+                                card_results[eq_card] = []
+                            card_results[eq_card].append(score)
+        return card_results
+
+    def _solve_chunk(self, strain_i, leader_i, current_trick, hands_pbn, solutions, leads=None):
         card_rank = [0x4000, 0x2000, 0x1000, 0x0800, 0x0400, 0x0200, 0x0100, 0x0080, 0x0040, 0x0020, 0x0010, 0x0008, 0x0004]
 
         # Filter out invalid PBN deals to prevent DDS crash (C library aborts on bad input)
         valid_hands = []
-        for h in hands_pbn:
+        valid_idx = []
+        for idx, h in enumerate(hands_pbn):
             ok, reason = self._validate_pbn(h)
             if ok:
                 valid_hands.append(h)
+                valid_idx.append(idx)
             elif len(valid_hands) == 0 and len(hands_pbn) - len(valid_hands) <= 5:
                 # Log first few rejected PBNs for debugging
                 sys.stderr.write(f"PBN rejected ({reason}): {h[:100]}\n")
@@ -226,12 +342,21 @@ class DDSolver:
             bo.deals[handno].trump = (strain_i - 1) % 5
             bo.deals[handno].first = leader_i
 
-            for i in range(3):
-                bo.deals[handno].currentTrickSuit[i] = 0
-                bo.deals[handno].currentTrickRank[i] = 0
-                if i < len(current_trick):
-                    bo.deals[handno].currentTrickSuit[i] = current_trick[i] // 13
-                    bo.deals[handno].currentTrickRank[i] = 14 - current_trick[i] % 13
+            if leads:
+                lead_c = leads[valid_idx[handno] % len(leads)]
+                bo.deals[handno].currentTrickSuit[0] = lead_c // 13
+                bo.deals[handno].currentTrickRank[0] = 14 - lead_c % 13
+                bo.deals[handno].currentTrickSuit[1] = 0
+                bo.deals[handno].currentTrickRank[1] = 0
+                bo.deals[handno].currentTrickSuit[2] = 0
+                bo.deals[handno].currentTrickRank[2] = 0
+            else:
+                for i in range(3):
+                    bo.deals[handno].currentTrickSuit[i] = 0
+                    bo.deals[handno].currentTrickRank[i] = 0
+                    if i < len(current_trick):
+                        bo.deals[handno].currentTrickSuit[i] = current_trick[i] // 13
+                        bo.deals[handno].currentTrickRank[i] = 14 - current_trick[i] % 13
 
             bo.deals[handno].remainCards = hands_pbn[handno].encode('utf-8')
 

@@ -57,6 +57,9 @@ def _coerce_result(card_results):
     return {str(k): [int(v) for v in values] for k, values in card_results.items()}
 
 
+from os_lock import new_os_lock
+
+
 class DDSRecorder:
     """Process-wide sink for DDS call records. All methods are classmethods."""
 
@@ -64,7 +67,7 @@ class DDSRecorder:
     path = None
 
     _fh = None
-    _lock = threading.Lock()
+    _lock = new_os_lock()
     _board = None
     _deal = None
     _seq = 0
@@ -168,11 +171,11 @@ class DDSRecorder:
 
     @classmethod
     def record_solve(cls, strain_i, leader_i, current_trick, hands_pbn, solutions,
-                     purpose, trick, result, elapsed_ms):
+                     purpose, trick, result, elapsed_ms, leads=None):
         if not cls.enabled:
             return
         cls._seq += 1
-        cls._write({
+        rec = {
             "t": "solve",
             "seq": cls._seq,
             "board": cls._board,
@@ -186,7 +189,10 @@ class DDSRecorder:
             "hands_pbn": list(hands_pbn),
             "result": _coerce_result(result),
             "ms": round(elapsed_ms, 3),
-        })
+        }
+        if leads:
+            rec["leads"] = _coerce_cards(leads)
+        cls._write(rec)
 
     @classmethod
     def record_par(cls, hand, vuln, result, elapsed_ms):

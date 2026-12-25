@@ -2,7 +2,7 @@
 import sys
 import os
 from util import calculate_seed
-from threading import Lock
+from os_lock import new_os_lock
 import numpy as np
 import platform
 import ctypes
@@ -79,7 +79,7 @@ class EPBotNative:
     _DEFAULT_STR_BUF = 1 << 14
 
     _dll = None
-    _dll_lock = Lock()
+    _dll_lock = new_os_lock()
 
     @classmethod
     def _load_dll(cls):
@@ -290,7 +290,7 @@ def _str_array(lst):
 class BBABotBid: 
 
     _dll_loaded = None  # Class-level attribute to store the DLL singleton
-    _lock = Lock()      # Lock to ensure thread-safe initialization
+    _lock = new_os_lock()      # Lock to ensure thread-safe initialization
 
     @classmethod
     def get_dll(cls, verbose = False):
@@ -342,10 +342,12 @@ class BBABotBid:
         }       
 
 
+    _cc_cache = {}
+
     def __init__(self, our_system_file, their_system_file, position, hand, vuln, dealer, scoring_matchpoint, verbose):
 
         dll = BBABotBid.get_dll(verbose)  # Retrieve the loaded DLL classes through the singleton
-        EPBot = dll["EPBot"]
+        self._epbot_cls = dll["EPBot"]
         self.verbose = verbose
         # We just needed to Load the .NET assembly
         if position == None:  
@@ -357,55 +359,60 @@ class BBABotBid:
         self.our_system = -1
         self.their_system = -1
         self.vuln_nsew = vuln
+        self.vuln_wethey = [self.vuln_nsew[1], self.vuln_nsew[0]]
+        self.scoring_matchpoint = scoring_matchpoint
         assert len(hand) == 16, "Hand must have 13 cards and each suit delimited by ."
         self.hand_str = hand.split('.')
         self.hand_str.reverse()
         self.hash_integer = calculate_seed(hand)         
         self.rng = self.get_random_generator()
 
-        # Initialize 4 players
-        self.players = [EPBot() for _ in range(4)]
-        if self.verbose:
-            print(f"BBA Version (DLL): {self.players[0].version()}")
         self.dealer = dealer
         self.position = position
 
         self.our_conventions, self.their_conventions = self.load_ccs()
-        # Position is always N=0, E=1, S=2, W=3
-        # Set system types for each player
-        for position in range(4):
-            if position % 2 == 0:  # N (0) and S (2)
-                we = self.C_NS
-                they = self.C_WE
-                self.vuln_wethey = self.vuln_nsew
-            else:  # E (1) and W (3)
-                we = self.C_WE
-                they = self.C_NS
-                self.vuln_wethey = [self.vuln_nsew[1], self.vuln_nsew[0]]
 
-            # Set the system type for each player
-            self.players[position].set_system_type(we, int(self.our_system))
-            self.players[position].set_system_type(they, int(self.their_system))
-            if self.verbose:
-                # This is what we play
-                print(f"Our system: {self.our_system_file}")
-                print(f"Their system: {self.their_system_file}")
-                print("Our System   :", self.players[position].system_name(we))
-                print("Their System :", self.players[position].system_name(they))
+        # Lazily initialize only the active seat's EPBot (4x fewer native setups);
+        # bid_hand() initializes all 4 seats on demand.
+        self.players = [None, None, None, None]
+        self._init_player(self.position)
+        if self.verbose:
+            print(f"BBA Version (DLL): {self.players[self.position].version()}")
 
-            # Iterate through the conventions array and set conventions for a player at a specific position
-            for convention, selected in self.our_conventions.items():
-                self.players[position].set_conventions(we, convention, selected)
+    def _init_player(self, position):
+        if self.players[position] is not None:
+            return
+        player = self._epbot_cls()
+        if position % 2 == 0:  # N (0) and S (2)
+            we = self.C_NS
+            they = self.C_WE
+        else:  # E (1) and W (3)
+            we = self.C_WE
+            they = self.C_NS
 
-            # Iterate through the conventions array and set conventions for a player at a specific position
-            for convention, selected in self.their_conventions.items():
-                self.players[position].set_conventions(they, convention, selected)
+        player.set_system_type(we, int(self.our_system))
+        player.set_system_type(they, int(self.their_system))
+        if self.verbose:
+            print(f"Our system: {self.our_system_file}")
+            print(f"Their system: {self.their_system_file}")
+            print("Our System   :", player.system_name(we))
+            print("Their System :", player.system_name(they))
 
-            # Set scoring type
-            if scoring_matchpoint == True:
-                self.players[position].scoring = self.SCORING_MATCH_POINTS
-            else:
-                self.players[position].scoring = self.SCORING_IMP
+        for convention, selected in self.our_conventions.items():
+            player.set_conventions(we, convention, selected)
+
+        for convention, selected in self.their_conventions.items():
+            player.set_conventions(they, convention, selected)
+
+        if self.scoring_matchpoint == True:
+            player.scoring = self.SCORING_MATCH_POINTS
+        else:
+            player.scoring = self.SCORING_IMP
+        self.players[position] = player
+
+    def _ensure_all_players(self):
+        for pos in range(4):
+            self._init_player(pos)
 
     def version(self):
         dll = BBABotBid.get_dll()  # Retrieve the loaded DLL classes through the singleton
@@ -446,6 +453,16 @@ class BBABotBid:
         The first line is `System type = N` and is the only line that is not a
         convention; every other line is `key = 0` or `key = 1`.
         """
+        try:
+            abs_path = os.path.abspath(path)
+            mtime = os.path.getmtime(abs_path)
+            cache_key = (abs_path, mtime)
+            cached = BBABotBid._cc_cache.get(cache_key)
+            if cached is not None:
+                return cached
+        except OSError:
+            cache_key = None
+
         conventions = {}
         system = -1
 
@@ -462,6 +479,8 @@ class BBABotBid:
             print(f"{Fore.RED}Error: Unable to load {path}{Style.RESET_ALL}")
             raise RuntimeError(f"Unable to load convention card {path}") from ex
 
+        if cache_key is not None:
+            BBABotBid._cc_cache[cache_key] = (conventions, system)
         return conventions, system
 
 
@@ -926,7 +945,37 @@ class BBABotBid:
 
         return arr_suits
 
+    # EPBot has room for 53 calls and fails on the next one ("Index was outside the bounds of the array")
+    EPBOT_MAX_CALLS = 53
+
+    @staticmethod
+    def close_long_auction(auction):
+        """End an auction that has reached EPBOT_MAX_CALLS. It only gets that long when a side runs from
+        doubled contract to doubled contract, so the last one is played doubled: ending it with passes
+        alone would let them escape undoubled, and pass would look better than double to us."""
+        calls = list(auction)
+        last = next((i for i in range(len(calls) - 1, -1, -1) if bidding.BID2ID[calls[i]] >= 5), None)
+        if last is None:
+            return calls
+        after = calls[last + 1:]
+        if 'X' in after:
+            # Redoubled: they would have run again, so it is not played redoubled
+            if 'XX' in after:
+                calls = calls[:last + 1 + after.index('XX')]
+        else:
+            declaring = last % 2
+            ran = any(calls[i] == 'X' and i % 2 != declaring for i in range(last))
+            if ran:
+                # The next defender to call doubles
+                if len(calls) % 2 == declaring:
+                    calls.append('PASS')
+                calls.append('X')
+        while len(calls) < 4 or calls[-3:] != ['PASS'] * 3:
+            calls.append('PASS')
+        return calls
+
     def bid_hand(self, auction, deal):
+        self._ensure_all_players()
         # To get deterministic result the hand is always North
         position = 0
         dealer = ((self.dealer - self.position) + 4) % 4 
@@ -967,11 +1016,17 @@ class BBABotBid:
         # Now bid the hand to the end
         # Always LHO" to start
         position = 1
+        calls_made = sum(1 for bid in auction if bidding.BID2ID[bid] >= 2)
         while passes < 3:
 
+            if calls_made >= self.EPBOT_MAX_CALLS:
+                bba_auction = self.close_long_auction(bba_auction)
+                sys.stderr.write(f"{Fore.YELLOW}Auction reached the {self.EPBOT_MAX_CALLS} calls EPBot can hold, closed as {bba_auction[-8:]}{Fore.RESET}\n")
+                break
             new_bid = self.players[position].get_bid()
             for i in range(4):
                 self.players[i].set_bid(position, new_bid)
+            calls_made += 1
             if new_bid == 0:
                 passes += 1
             else:

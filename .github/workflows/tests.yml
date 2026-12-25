@@ -42,7 +42,10 @@ jobs:
           done
 
       - name: Install test dependencies
-        run: pip install pytest numpy colorama prometheus_client psutil
+        run: >-
+          pip install
+          pytest numpy scipy colorama prometheus_client psutil
+          onnxruntime gevent gunicorn flask flask-cors flask-limiter
 
       - name: Run tests
         run: python -m pytest tests/ -q

@@ -2,7 +2,6 @@ import time
 import json
 import os
 import numpy as np
-import tensorflow as tf
 
 import binary
 import deck52
@@ -465,6 +464,9 @@ class CardPlayer:
 
         current_trick_players = [(leader_i + i) % 4 for i in range(len(current_trick52))]
         rng = self.get_random_generator()
+        own_hand_str = deck52.deal_to_str(self.hand52)
+        pub_hand_str = deck52.deal_to_str(self.public52)
+        pub_hand_idx = [1, 3, 1, 1][self.player_i]
         hands_pbn = []
         for i in range(n_samples):
             hands = [None, None, None, None]
@@ -472,8 +474,8 @@ class CardPlayer:
                 rng.shuffle(pips[j])
             pip_i = [0, 0, 0, 0]
 
-            hands[self.player_i] = deck52.deal_to_str(self.hand52)
-            hands[[1,3,1,1][self.player_i]] = deck52.deal_to_str(self.public52)
+            hands[self.player_i] = own_hand_str
+            hands[pub_hand_idx] = pub_hand_str
 
             for j in range(4):
                 if hands[j] is None:
@@ -525,6 +527,9 @@ class CardPlayer:
             print("Samples:", n_samples, " Solving:",len(hands_pbn))
         
         dd_solved = self.dds.solve(self.strain_i, leader_i, current_trick52, hands_pbn, 3, purpose="play")
+        # Kept for the tie-break in prefer_losing_trick_now (upstream v0.9.0.6)
+        self._dd_eval_ctx = {"trick_i": trick_i, "current_trick": list(current_trick52), "pbn": hands_pbn,
+                             "dd": dd_solved, "prob": probabilities_list, "use_probability": use_probability}
 
         if dd_solved is None:
             return {}, ([], None)
@@ -954,8 +959,9 @@ class CardPlayer:
                     else:
                         adjust_card += round(insta_score * self.models.play_reward_threshold_NN_factor_IMP,2)
                 # When sampling quality is low, boost NN influence since DD results are unreliable
-                if quality < self.models.pimc_bidding_quality and insta_score > 0.1:
-                    nn_boost = round(insta_score * 10, 2)
+                low_q_factor = getattr(self.models, 'low_quality_nn_factor', 10.0)
+                if low_q_factor > 0 and quality < self.models.pimc_bidding_quality and insta_score > 0.1:
+                    nn_boost = round(insta_score * low_q_factor, 2)
                     adjust_card += nn_boost
             else:
                 # If we can take rest we don't adjust, then NN will decide if equal
@@ -1098,8 +1104,9 @@ class CardPlayer:
                     else:
                         adjust_card += round(insta_score * self.models.play_reward_threshold_NN_factor_IMP,2)
                 # When sampling quality is low, boost NN influence since DD results are unreliable
-                if quality < self.models.pimc_bidding_quality and insta_score > 0.1:
-                    nn_boost = round(insta_score * 10, 2)
+                low_q_factor = getattr(self.models, 'low_quality_nn_factor', 10.0)
+                if low_q_factor > 0 and quality < self.models.pimc_bidding_quality and insta_score > 0.1:
+                    nn_boost = round(insta_score * low_q_factor, 2)
                     adjust_card += nn_boost
             else:
                 # If we can take rest we don't adjust, then NN will decide if equal
@@ -1170,6 +1177,8 @@ class CardPlayer:
                         #print("Who", who)
                     candidate_cards = [card for _, card in candidate_cards]
 
+        candidate_cards = self.prefer_losing_trick_now(trick_i, leader_i, current_trick, play_status, candidate_cards, card_dd)
+
         # Select the right card
         right_card, who = carding.select_right_card_for_play(candidate_cards, self.get_random_generator(), self.contract, self.models, self.hand_str, self.public_hand_str, self.player_i, tricks52, current_trick, missing_cards, play_status, who, claim_cards,  self.verbose)
         best_card_resp = CardResp(
@@ -1184,6 +1193,87 @@ class CardPlayer:
         )
 
         return best_card_resp
+
+    def prefer_losing_trick_now(self, trick_i, leader_i, current_trick, play_status, candidate_cards, card_dd):
+        """Double-dummy tie-break for declarer on lead: lose the trick we must lose now (upstream v0.9.0.6)."""
+        start = getattr(self.models, "lose_trick_early_from_trick", 0)
+        if start <= 0 or trick_i + 1 < start or play_status != "Lead" or self.player_i % 2 == 0:
+            return candidate_cards
+        ctx = getattr(self, "_dd_eval_ctx", None)
+        if ctx is None or ctx["trick_i"] != trick_i or ctx["current_trick"] != list(current_trick) or len(ctx["pbn"]) > 20:
+            return candidate_cards
+        if len(candidate_cards) < 2:
+            return candidate_cards
+
+        def raw(c):
+            e_tricks, e_score, e_make, _ = card_dd[c.card.code()]
+            return e_tricks, e_score, e_make
+
+        top = raw(candidate_cards[0])
+        tied = [c for c in candidate_cards if all(abs(a - b) < 1e-6 for a, b in zip(raw(c), top))]
+        if len(tied) < 2:
+            return candidate_cards
+
+        n = len(ctx["pbn"])
+        if ctx["use_probability"]:
+            weights = [float(p) for p in ctx["prob"][:n]]
+        else:
+            weights = [1.0 / n] * n
+        remaining = 13 - trick_i
+
+        def p_lose_now(card):
+            card52 = card.card.code()
+            total = 0.0
+            for i, pbn in enumerate(ctx["pbn"]):
+                # Only where a trick must be lost anyway
+                if ctx["dd"][card52][i] >= remaining:
+                    continue
+                if self._opponents_win_trick(self._pbn_without(pbn, leader_i, card52), leader_i, [card52]):
+                    total += weights[i]
+            return total
+
+        scores = [p_lose_now(c) for c in tied]
+        best = max(range(len(tied)), key=lambda k: scores[k])
+        if self.verbose:
+            print("Lose trick now tie-break:", ", ".join(f"{c.card}={s:.2f}" for c, s in zip(tied, scores)))
+        if scores[best] > scores[0] + 1e-6:
+            chosen = tied[best]
+            if self.verbose:
+                print(f"Preferring {chosen.card} over {tied[0].card}: gives up the trick that must be lost now")
+            candidate_cards = [chosen] + [c for c in candidate_cards if c is not chosen]
+        return candidate_cards
+
+    @staticmethod
+    def _pbn_without(pbn, seat, card52):
+        """The PBN deal (as built for DDS, seats in BEN order after 'N:') without card52 in seat."""
+        hands = pbn[2:].split(" ")
+        suits = hands[seat].split(".")
+        suits[card52 // 13] = suits[card52 // 13].replace(Card.RANKS[card52 % 13], "", 1)
+        hands[seat] = ".".join(suits)
+        return "N:" + " ".join(hands)
+
+    def _opponents_win_trick(self, pbn, leader_i, trick):
+        """Whether the defenders win the current trick when every player plays a double-dummy
+        best card, each side choosing among its best cards to win the trick itself."""
+        if len(trick) == 4:
+            led_suit = trick[0] // 13
+            trump = self.strain_i - 1 if self.strain_i > 0 else -1
+            def strength(c):
+                if c // 13 == trump:
+                    return 200 - c % 13
+                if c // 13 == led_suit:
+                    return 100 - c % 13
+                return 0
+            winner = (leader_i + max(range(4), key=lambda k: strength(trick[k]))) % 4
+            return winner % 2 == 0
+        seat = (leader_i + len(trick)) % 4
+        solved = self.dds.solve(self.strain_i, leader_i, trick, [pbn], 3, purpose="loseearly")
+        if not solved:
+            return False
+        best = max(v[0] for v in solved.values())
+        options = [c for c, v in solved.items() if v[0] == best]
+        outcomes = (self._opponents_win_trick(self._pbn_without(pbn, seat, c), leader_i, trick + [c]) for c in options)
+        return any(outcomes) if seat % 2 == 0 else all(outcomes)
 
     def create_card(self, suit_adjust, card52, e_tricks, e_score, e_make, msg, adjust_card, insta_score):
         card = CandidateCard(

@@ -32,9 +32,15 @@ graceful_timeout = 30
 keepalive = 30
 
 # --- Preload ---
-# Disabled: BBA .NET finalizers segfault during GC (uncatchable by Python).
-# Each worker loads models independently. Uses more memory but avoids crash.
-preload_app = False
+# Enabled with fork-safe deferred runtime initialization: the master process
+# imports gameapi (TensorFlow, Keras, NumPy, Flask, gevent, and convention-card
+# verification) while strictly single-threaded, sharing ~235-400 MiB of Python
+# and libtensorflow pages across workers via copy-on-write. TensorFlow model
+# loading (which spawns Eigen C++ threads), native EPBot/BBA (NativeAOT .NET
+# threads), CoreCLR (if enabled), and DDS are deferred to `post_worker_init`
+# so every worker initializes them cleanly post-fork with zero deadlock/crash.
+os.environ.setdefault("BEN_DEFER_WORKER_INIT", "1")
+preload_app = True
 
 # --- Logging ---
 accesslog = "-"
@@ -46,6 +52,36 @@ proc_name = "ben-bridge-ai"
 
 
 # --- Hooks ---
+def on_starting(server):
+    """Clear stale per-CPU lock files from any prior container/process run."""
+    import glob as _glob
+
+    for path in _glob.glob("/tmp/ben_cpu_slot_*.lock"):
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
+def when_ready(server):
+    """Freeze preloaded Python objects before forking workers.
+
+    Without `gc.freeze()`, the first `gc.collect()` in each child worker
+    writes `gc_refs` headers across every preloaded TensorFlow/Keras/NumPy
+    Python object, breaking ~167 MiB of copy-on-write sharing per worker.
+    Freezing moves those long-lived module objects out of cyclic GC tracking
+    so forked workers keep CoW pages shared and run faster GC cycles.
+    """
+    import gc as _gc
+
+    _gc.collect()
+    _gc.freeze()
+    server.log.info(
+        "ben master: froze %d preloaded Python objects for CoW sharing",
+        _gc.get_freeze_count(),
+    )
+
+
 def post_worker_init(worker):
     """Warm up every TF predictor immediately after the worker forks.
 
@@ -61,50 +97,76 @@ def post_worker_init(worker):
     """
     import os as _os
 
-    # Pin this worker to a single CPU. Without pinning, the kernel can
-    # migrate a worker between vCPUs between requests; each migration
-    # cold-evicts L1/L2 cache, so the next TF inference re-warms the
-    # cache from L3/RAM (~5-15 % per-call slowdown for small TF graphs
-    # like ours). With 4 workers on a 4-vCPU box, one worker per CPU
-    # is the natural assignment.
+    # Pin this worker to a single dedicated CPU ONLY when workers <= available
+    # CPUs. When workers <= cores, 1:1 pinning avoids L1/L2 cache cold-eviction
+    # on vCPU migration (~5-15% win). When workers > cores (oversubscribed for
+    # concurrency/HoL absorption, e.g., 4 workers on cpuset 0-1 or 6-8 workers
+    # on 4 cores), modulo pinning stacks workers unevenly onto a subset of cores
+    # and prevents CFS from using an idle sibling core — so leave the full
+    # container cpuset intact and let Linux CFS load-balance across all cores.
     #
-    # Each worker atomically claims the next CPU index via a small
-    # lock file under /tmp. The file is wiped per container start so
-    # every restart begins fresh at index 0.
-    try:
-        import fcntl
+    # When pinning 1:1, claim a slot via non-blocking per-CPU flock rather than
+    # an incrementing counter file: if a worker crashes or is OOM-killed, the
+    # kernel automatically releases its flock so the respawned worker reclaims
+    # the exact vacated core instead of colliding with a live worker.
+    if _os.environ.get("BEN_CPU_PIN", "1").strip().lower() not in ("0", "false", "no"):
+        try:
+            import fcntl
 
-        cpu_list = sorted(_os.sched_getaffinity(0))
-        if cpu_list:
-            counter_file = "/tmp/ben_cpu_pin_index"
-            with open(counter_file, "a+") as f:
-                fcntl.flock(f.fileno(), fcntl.LOCK_EX)
-                f.seek(0)
-                contents = f.read().strip()
-                idx = int(contents) if contents else 0
-                f.seek(0)
-                f.truncate()
-                f.write(str(idx + 1))
-            target_cpu = cpu_list[idx % len(cpu_list)]
-            _os.sched_setaffinity(0, {target_cpu})
-            worker.log.info(
-                "ben: pinned worker pid=%s to cpu=%d (idx=%d, available=%s)",
-                worker.pid, target_cpu, idx, cpu_list,
-            )
-    except (AttributeError, OSError, ImportError) as exc:
-        # macOS / non-Linux dev environments don't have sched_setaffinity;
-        # `fcntl.flock` may also be missing on Windows. Either way, just
-        # skip pinning and let the kernel scheduler do its thing.
-        worker.log.info("ben: skipping CPU pinning (%s)", exc)
-
-    if _os.environ.get("BEN_DISABLE_WARMUP") == "1":
-        worker.log.info("ben warmup: disabled via BEN_DISABLE_WARMUP")
-        return
+            cpu_list = sorted(_os.sched_getaffinity(0))
+            n_workers = getattr(getattr(worker, "cfg", None), "workers", workers)
+            if cpu_list and n_workers <= len(cpu_list):
+                pinned_cpu = None
+                for cpu in cpu_list:
+                    slot_path = f"/tmp/ben_cpu_slot_{cpu}.lock"
+                    fd = _os.open(slot_path, _os.O_CREAT | _os.O_RDWR, 0o600)
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        # Hold fd open on the worker for its entire lifetime so
+                        # the kernel releases the slot automatically on exit.
+                        worker._cpu_pin_fd = fd
+                        pinned_cpu = cpu
+                        break
+                    except BlockingIOError:
+                        _os.close(fd)
+                if pinned_cpu is not None:
+                    _os.sched_setaffinity(0, {pinned_cpu})
+                    worker.log.info(
+                        "ben: pinned worker pid=%s to cpu=%d (workers=%d, available=%s)",
+                        worker.pid, pinned_cpu, n_workers, cpu_list,
+                    )
+                else:
+                    worker.log.info(
+                        "ben: all %d CPU slots claimed; leaving worker pid=%s across cpuset=%s",
+                        len(cpu_list), worker.pid, cpu_list,
+                    )
+            elif cpu_list:
+                worker.log.info(
+                    "ben: skipping 1:1 CPU pinning (workers=%d > available_cpus=%d %s); "
+                    "allowing CFS scheduling across full cpuset",
+                    n_workers, len(cpu_list), cpu_list,
+                )
+        except (AttributeError, OSError, ImportError) as exc:
+            # macOS / non-Linux dev environments don't have sched_setaffinity;
+            # `fcntl.flock` may also be missing on Windows. Either way, just
+            # skip pinning and let the kernel scheduler do its thing.
+            worker.log.info("ben: skipping CPU pinning (%s)", exc)
 
     try:
         import gameapi as _gameapi
     except Exception as exc:  # noqa: BLE001
         worker.log.exception("ben warmup: gameapi import failed (%s)", exc)
+        return
+
+    # Complete post-fork runtime initialization (TF models, DDS, lazy BBA).
+    # Runs after CPU pinning so DDS honours the worker's pinned affinity.
+    if hasattr(_gameapi, "init_worker_runtime"):
+        worker.log.info("ben worker init: loading models and solver post-fork")
+        _gameapi.init_worker_runtime()
+        worker.log.info("ben worker init: complete")
+
+    if _os.environ.get("BEN_DISABLE_WARMUP") == "1":
+        worker.log.info("ben warmup: disabled via BEN_DISABLE_WARMUP")
         return
 
     models = getattr(_gameapi, "models", None)
@@ -118,3 +180,30 @@ def post_worker_init(worker):
         worker.log.info("ben warmup: complete")
     except Exception as exc:  # noqa: BLE001
         worker.log.exception("ben warmup: failed mid-flight (%s)", exc)
+
+    # Freeze long-lived post-fork model & trace objects too so per-request
+    # `gc.collect()` only scans request-scoped allocations (<1 ms vs ~63 ms).
+    import gc as _gc
+    _gc.collect()
+    _gc.freeze()
+
+
+def worker_exit(server, worker):
+    """Bypass macOS post-fork C++ static destructors on worker exit.
+
+    On macOS (`darwin`), onnxruntime's `OneDsTelemetry::~OneDsTelemetry()`
+    can call `sqlite3_exec() -> _os_log_preferences_refresh()` during C++ static
+    teardown after `fork()`, triggering a SIGSEGV CrashReporter dialog. Paired
+    with `ort.disable_telemetry_events()` in `nn/onnx_config.py`, calling
+    `os._exit(0)` here on darwin guarantees clean rc=0 worker teardown while
+    leaving Linux production shutdown unchanged.
+    """
+    import sys as _sys
+
+    if _sys.platform == "darwin":
+        try:
+            _sys.stdout.flush()
+            _sys.stderr.flush()
+        except Exception:
+            pass
+        os._exit(0)

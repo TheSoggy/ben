@@ -12,7 +12,6 @@ The padding rows are zeros and every row is predicted on its own, so the real
 rows get exactly the same result.
 """
 import numpy as np
-import tensorflow as tf
 
 
 def padded_size(n):
@@ -23,16 +22,40 @@ def padded_size(n):
     return -(-n // step) * step
 
 
-def pad(x, size):
-    """x with zero rows added up to size rows."""
+def pad(x, size, dtype=None):
+    """x with zero rows added up to size rows, optionally cast to dtype in one allocation."""
     x = np.asarray(x)
+    out_dtype = x.dtype if dtype is None else np.dtype(dtype)
     n = x.shape[0]
     if n == size:
-        return x
-    return np.concatenate([x, np.zeros((size - n,) + x.shape[1:], dtype=x.dtype)])
+        if x.dtype == out_dtype:
+            return x
+        return np.asarray(x, dtype=out_dtype)
+    out = np.zeros((size,) + x.shape[1:], dtype=out_dtype)
+    out[:n] = x
+    return out
+
+
+def _unpad_one_numpy(out, n):
+    arr = out.numpy() if hasattr(out, 'numpy') else out
+    if getattr(arr, 'ndim', 0) > 0:
+        return arr[:n]
+    return arr
+
+
+def unpad_numpy(result, n):
+    """Convert TF tensor(s) to numpy and slice the first n rows directly.
+
+    Avoids tf.nest.map_structure and TF eager StridedSlice dispatch overhead.
+    A scalar output (e.g. bidder alerts without alert support) is kept as-is.
+    """
+    if isinstance(result, tuple):
+        return tuple(_unpad_one_numpy(out, n) for out in result)
+    if isinstance(result, list):
+        return [_unpad_one_numpy(out, n) for out in result]
+    return _unpad_one_numpy(result, n)
 
 
 def unpad(result, n):
-    """The first n rows of every output (a tensor, an array or a tuple/list of them).
-    A scalar output, like the bidder's alerts without alert support, is kept as it is."""
-    return tf.nest.map_structure(lambda out: out[:n] if len(out.shape) else out, result)
+    """Backward-compatible wrapper around unpad_numpy."""
+    return unpad_numpy(result, n)
