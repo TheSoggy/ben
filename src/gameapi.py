@@ -31,7 +31,6 @@ absl.logging.get_absl_handler().python_handler.stream = open(os.devnull, 'w')
 absl.logging.set_verbosity(absl.logging.FATAL)
 absl.logging.set_stderrthreshold(absl.logging.FATAL)
 
-import tensorflow as tf
 import psutil
 
 from gevent.pywsgi import WSGIServer
@@ -115,8 +114,6 @@ warnings.filterwarnings("ignore")
 
 # Set logging level to suppress warnings
 logging.getLogger().setLevel(logging.CRITICAL)
-# Just disables the warnings
-import tensorflow as tf
 from nn.opponents import Opponents
 
 from flask_limiter import Limiter
@@ -623,18 +620,35 @@ if sys.platform == 'win32':
     sys.stderr.write(f"PythonNet: {util.get_pythonnet_version()}\n") 
     sys.stderr.write(f"{util.check_dotnet_version()}\n") 
 
-# Try to fetch Keras version or handle older TensorFlow versions
-try:
-    keras_version = tf.keras.__version__
-except AttributeError:
-    keras_version = "Not integrated with TensorFlow"
-    configfile = configfile.replace("default.conf", "TF1.x/default_tf1x.conf")
-
-# Write to stderr
-sys.stderr.write(f"Loading TensorFlow {tf.__version__} - Keras version: {keras_version}\n")
 sys.stderr.write(f"NumPy Version : {np.__version__}\n")
 
 configuration = conf.load(configfile)
+
+# Under preload_app = True (BEN_DEFER_WORKER_INIT=1), pre-import TensorFlow in
+# the single-threaded master ONLY if the active config references .keras/.h5
+# models, so TF2 workers keep CoW sharing of libtensorflow while pure-ONNX
+# workers never import TensorFlow at all.
+def _config_uses_tf_models(cfg):
+    for section in ('bidding', 'cardplay', 'lead', 'contract', 'eval'):
+        if not cfg.has_section(section):
+            continue
+        for _, val in cfg.items(section):
+            if isinstance(val, str) and val.strip().lower().endswith(('.keras', '.h5', '.pb')):
+                return True
+    return False
+
+if os.environ.get("BEN_DEFER_WORKER_INIT") == "1" and _config_uses_tf_models(configuration):
+    import tensorflow as _tf_preload  # noqa: F401
+
+if 'tensorflow' in sys.modules:
+    _tf = sys.modules['tensorflow']
+    try:
+        keras_version = _tf.keras.__version__
+    except AttributeError:
+        keras_version = "Not integrated with TensorFlow"
+    sys.stderr.write(f"Loading TensorFlow {_tf.__version__} - Keras version: {keras_version}\n")
+else:
+    sys.stderr.write("TensorFlow not imported (lazy-loaded only if .keras models are configured)\n")
 
 try:
     if (configuration["models"]['tf_version'] == "2"):
@@ -800,7 +814,8 @@ def init_worker_runtime():
 
     print(f"Setting seed = {seed}")
     np.random.seed(seed)
-    tf.random.set_seed(seed)
+    if 'tensorflow' in sys.modules:
+        sys.modules['tensorflow'].random.set_seed(seed)
     _runtime_initialized_pid = pid
 
 
@@ -1993,7 +2008,8 @@ def autoplay():
         hash_integer = calculate_seed(deal_str)
         print(f"[Autoplay] Setting seed based on deal hash: {hash_integer}")
         np.random.seed(hash_integer)
-        tf.random.set_seed(hash_integer)
+        if 'tensorflow' in sys.modules:
+            sys.modules['tensorflow'].random.set_seed(hash_integer)
 
         mp = models.matchpoint      
         if request.args.get("tournament"):

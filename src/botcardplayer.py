@@ -2,7 +2,6 @@ import time
 import json
 import os
 import numpy as np
-import tensorflow as tf
 
 import binary
 import deck52

@@ -3,14 +3,30 @@ import os.path
 
 from configparser import ConfigParser
 
-# TensorFlow implementations
-from nn.player_tf2 import BatchPlayer as BatchPlayerTF
-from nn.bid_info_tf2 import BidInfo as BidInfoTF
-from nn.leader_tf2 import Leader as LeaderTF
-from nn.lead_singledummy_tf2 import LeadSingleDummy as LeadSingleDummyTF
-from nn.contract_tf2 import Contract as ContractTF
-from nn.bidder_tf2 import Bidder as BidderTF
-from nn.trick_tf2 import Trick as TrickTF
+# TensorFlow modules are loaded lazily so pure-ONNX workers never import TensorFlow
+_tf_modules = {}
+
+def _get_tf_module(name):
+    """Lazy-load TensorFlow implementation modules on first use."""
+    if name not in _tf_modules:
+        if name == 'Leader':
+            from nn.leader_tf2 import Leader as cls
+        elif name == 'BatchPlayer':
+            from nn.player_tf2 import BatchPlayer as cls
+        elif name == 'BidInfo':
+            from nn.bid_info_tf2 import BidInfo as cls
+        elif name == 'LeadSingleDummy':
+            from nn.lead_singledummy_tf2 import LeadSingleDummy as cls
+        elif name == 'Contract':
+            from nn.contract_tf2 import Contract as cls
+        elif name == 'Bidder':
+            from nn.bidder_tf2 import Bidder as cls
+        elif name == 'Trick':
+            from nn.trick_tf2 import Trick as cls
+        else:
+            raise ValueError(f"Unknown TF module: {name}")
+        _tf_modules[name] = cls
+    return _tf_modules[name]
 
 from nn.model_path_provider import IsolatedModelPathProvider, find_best_temp_drive
 
@@ -41,53 +57,53 @@ def _get_onnx_module(name):
 
 
 # Auto-detection factory functions based on file extension
-def Leader(model_path):
+def Leader(model_path, cache_key=None):
     """Auto-select Leader implementation based on file extension"""
     if model_path.endswith('.onnx'):
-        return _get_onnx_module('Leader')(model_path)
-    return LeaderTF(model_path)
+        return _get_onnx_module('Leader')(model_path, cache_key=cache_key)
+    return _get_tf_module('Leader')(model_path)
 
 
-def BatchPlayer(name, model_path):
+def BatchPlayer(name, model_path, cache_key=None):
     """Auto-select BatchPlayer implementation based on file extension"""
     if model_path.endswith('.onnx'):
-        return _get_onnx_module('BatchPlayer')(name, model_path)
-    return BatchPlayerTF(name, model_path)
+        return _get_onnx_module('BatchPlayer')(name, model_path, cache_key=cache_key)
+    return _get_tf_module('BatchPlayer')(name, model_path)
 
 
-def BidInfo(model_path):
+def BidInfo(model_path, cache_key=None):
     """Auto-select BidInfo implementation based on file extension"""
     if model_path.endswith('.onnx'):
-        return _get_onnx_module('BidInfo')(model_path)
-    return BidInfoTF(model_path)
+        return _get_onnx_module('BidInfo')(model_path, cache_key=cache_key)
+    return _get_tf_module('BidInfo')(model_path)
 
 
-def LeadSingleDummy(model_path):
+def LeadSingleDummy(model_path, cache_key=None):
     """Auto-select LeadSingleDummy implementation based on file extension"""
     if model_path.endswith('.onnx'):
-        return _get_onnx_module('LeadSingleDummy')(model_path)
-    return LeadSingleDummyTF(model_path)
+        return _get_onnx_module('LeadSingleDummy')(model_path, cache_key=cache_key)
+    return _get_tf_module('LeadSingleDummy')(model_path)
 
 
-def Contract(model_path):
+def Contract(model_path, cache_key=None):
     """Auto-select Contract implementation based on file extension"""
     if model_path.endswith('.onnx'):
-        return _get_onnx_module('Contract')(model_path)
-    return ContractTF(model_path)
+        return _get_onnx_module('Contract')(model_path, cache_key=cache_key)
+    return _get_tf_module('Contract')(model_path)
 
 
-def Bidder(name, model_path, alert_supported):
+def Bidder(name, model_path, alert_supported, cache_key=None):
     """Auto-select Bidder implementation based on file extension"""
     if model_path.endswith('.onnx'):
-        return _get_onnx_module('Bidder')(name, model_path, alert_supported)
-    return BidderTF(name, model_path, alert_supported)
+        return _get_onnx_module('Bidder')(name, model_path, alert_supported, cache_key=cache_key)
+    return _get_tf_module('Bidder')(name, model_path, alert_supported)
 
 
-def Trick(model_path):
+def Trick(model_path, cache_key=None):
     """Auto-select Trick implementation based on file extension"""
     if model_path.endswith('.onnx'):
-        return _get_onnx_module('Trick')(model_path)
-    return TrickTF(model_path)
+        return _get_onnx_module('Trick')(model_path, cache_key=cache_key)
+    return _get_tf_module('Trick')(model_path)
 
 class Models:
 
@@ -587,28 +603,38 @@ class Models:
         # read-only opens are safe and share the OS page cache instead of
         # duplicating files in /tmp (which also counts against Docker cgroup RAM).
         if os.name == 'posix':
-            def _resolve_path(p):
+            def _resolve(p):
                 if not os.path.exists(p):
                     raise FileNotFoundError(f"Original model file not found: {p}")
-                return p
+                if p.endswith('.onnx'):
+                    return p, os.path.realpath(p)
+                return p, None
         else:
             auto_selected_path = find_best_temp_drive(
                 temp_subdir_name="BEN_model_temp_storage"
             )
             path_provider = IsolatedModelPathProvider(base_temp_storage_path=auto_selected_path)
-            _resolve_path = path_provider.get_path
+
+            def _resolve(p):
+                if p.endswith('.onnx'):
+                    if not os.path.exists(p):
+                        raise FileNotFoundError(f"Original model file not found: {p}")
+                    return p, os.path.realpath(p)
+                return path_provider.get_path(p), None
 
         bidder_path = os.path.abspath(os.path.join(base_path, conf['bidding']['bidder']))
         opp_cfg = conf.get('bidding', 'opponent', fallback=None) if conf.has_section('bidding') else None
         opponent_path = os.path.abspath(os.path.join(base_path, opp_cfg)) if opp_cfg not in ('none', None) else bidder_path
 
-        bidder_model = Bidder('bidder', _resolve_path(bidder_path), alert_supported=alert_supported)
+        bp, bk = _resolve(bidder_path)
+        bidder_model = Bidder('bidder', bp, alert_supported=alert_supported, cache_key=bk)
         if opponent_path == bidder_path:
             # Stateless read-only inference wrapper: share the exact same model
             # instead of loading a second full copy (e.g. 18.4 MB GIB-BBO-8742).
             opponent_model = bidder_model
         else:
-            opponent_model = Bidder('opponent', _resolve_path(opponent_path), alert_supported=alert_supported)
+            op, ok = _resolve(opponent_path)
+            opponent_model = Bidder('opponent', op, alert_supported=alert_supported, cache_key=ok)
         if verbose:
             print(f"Loaded bidding models")
 
@@ -619,18 +645,29 @@ class Models:
         contract_path = os.path.join(base_path, conf['contract']['contract'])
         trick_path = os.path.join(base_path, conf['contract']['trick'])
         if use_bba:
-            contract_model = lambda p=contract_path: Contract(_resolve_path(p))
-            trick_model = lambda p=trick_path: Trick(_resolve_path(p))
+            def _load_contract(p=contract_path):
+                rp, rk = _resolve(p)
+                return Contract(rp, cache_key=rk)
+            def _load_trick(p=trick_path):
+                rp, rk = _resolve(p)
+                return Trick(rp, cache_key=rk)
+            contract_model = _load_contract
+            trick_model = _load_trick
         else:
-            contract_model = Contract(_resolve_path(contract_path))
-            trick_model = Trick(_resolve_path(trick_path))
+            rp, rk = _resolve(contract_path)
+            contract_model = Contract(rp, cache_key=rk)
+            rp, rk = _resolve(trick_path)
+            trick_model = Trick(rp, cache_key=rk)
 
-        binfo_model = BidInfo(_resolve_path(os.path.join(base_path, conf['bidding']['info'])))
+        rp, rk = _resolve(os.path.join(base_path, conf['bidding']['info']))
+        binfo_model = BidInfo(rp, cache_key=rk)
         if verbose:
             print(f"Loaded contract and bidding info models")
 
-        lead_suit_model = Leader(_resolve_path(os.path.join(base_path, conf['lead']['lead_suit'])))
-        lead_nt_model = Leader(_resolve_path(os.path.join(base_path, conf['lead']['lead_nt'])))
+        rp, rk = _resolve(os.path.join(base_path, conf['lead']['lead_suit']))
+        lead_suit_model = Leader(rp, cache_key=rk)
+        rp, rk = _resolve(os.path.join(base_path, conf['lead']['lead_nt']))
+        lead_nt_model = Leader(rp, cache_key=rk)
         if verbose:
             print(f"Loaded lead models")
 
@@ -639,19 +676,28 @@ class Models:
         need_sd = (not double_dummy) or (not use_bba and not double_dummy_calculator and estimator in ('sde', 'both'))
         need_sd_no_lead = (not use_bba and not double_dummy_calculator and estimator in ('dde', 'both'))
         if need_sd:
-            sd_model = LeadSingleDummy(_resolve_path(sd_path))
+            rp, rk = _resolve(sd_path)
+            sd_model = LeadSingleDummy(rp, cache_key=rk)
         else:
-            sd_model = lambda p=sd_path: LeadSingleDummy(_resolve_path(p))
+            def _load_sd(p=sd_path):
+                rp, rk = _resolve(p)
+                return LeadSingleDummy(rp, cache_key=rk)
+            sd_model = _load_sd
         if need_sd_no_lead:
-            sd_model_no_lead = LeadSingleDummy(_resolve_path(sd_no_lead_path))
+            rp, rk = _resolve(sd_no_lead_path)
+            sd_model_no_lead = LeadSingleDummy(rp, cache_key=rk)
         else:
-            sd_model_no_lead = lambda p=sd_no_lead_path: LeadSingleDummy(_resolve_path(p))
+            def _load_sd_no_lead(p=sd_no_lead_path):
+                rp, rk = _resolve(p)
+                return LeadSingleDummy(rp, cache_key=rk)
+            sd_model_no_lead = _load_sd_no_lead
         if verbose:
             print(f"Loaded single dummy models")
 
-        player_models = [
-            BatchPlayer(name, _resolve_path(os.path.join(base_path, conf['cardplay'][name]))) for name in player_names
-        ]
+        player_models = []
+        for name in player_names:
+            rp, rk = _resolve(os.path.join(base_path, conf['cardplay'][name]))
+            player_models.append(BatchPlayer(name, rp, cache_key=rk))
 
         if verbose:
             print(f"loaded {len(player_models)} player models")
