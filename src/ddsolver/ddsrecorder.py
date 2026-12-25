@@ -57,6 +57,9 @@ def _coerce_result(card_results):
     return {str(k): [int(v) for v in values] for k, values in card_results.items()}
 
 
+from os_lock import new_os_lock
+
+
 class DDSRecorder:
     """Process-wide sink for DDS call records. All methods are classmethods."""
 
@@ -64,7 +67,7 @@ class DDSRecorder:
     path = None
 
     _fh = None
-    _lock = threading.Lock()
+    _lock = new_os_lock()
     _board = None
     _deal = None
     _seq = 0

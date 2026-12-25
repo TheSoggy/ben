@@ -2,7 +2,7 @@
 import sys
 import os
 from util import calculate_seed
-from threading import Lock
+from os_lock import new_os_lock
 import numpy as np
 import platform
 import ctypes
@@ -79,7 +79,7 @@ class EPBotNative:
     _DEFAULT_STR_BUF = 1 << 14
 
     _dll = None
-    _dll_lock = Lock()
+    _dll_lock = new_os_lock()
 
     @classmethod
     def _load_dll(cls):
@@ -290,7 +290,7 @@ def _str_array(lst):
 class BBABotBid: 
 
     _dll_loaded = None  # Class-level attribute to store the DLL singleton
-    _lock = Lock()      # Lock to ensure thread-safe initialization
+    _lock = new_os_lock()      # Lock to ensure thread-safe initialization
 
     @classmethod
     def get_dll(cls, verbose = False):

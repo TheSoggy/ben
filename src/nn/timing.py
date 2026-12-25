@@ -16,7 +16,7 @@ Usage:
 
 import time
 from collections import defaultdict
-from threading import Lock
+from os_lock import new_os_lock
 
 
 class ModelTimer:
@@ -24,7 +24,7 @@ class ModelTimer:
 
     enabled = False  # Set to True to enable timing
     _stats = defaultdict(lambda: {'count': 0, 'total_ms': 0.0, 'min_ms': float('inf'), 'max_ms': 0.0, 'items': 0})
-    _lock = Lock()
+    _lock = new_os_lock()
 
     @classmethod
     def record(cls, model_name: str, duration_ms: float, items: int = 0):

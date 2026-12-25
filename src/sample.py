@@ -2,6 +2,7 @@ import sys
 import time
 import math
 import os
+import copy
 import numpy as np
 
 import binary
@@ -12,7 +13,7 @@ from util import get_all_hidden_cards32, get_all_hidden_cards, convert_to_probab
 from configparser import ConfigParser
 from util import hand_to_str
 from collections import defaultdict, OrderedDict
-from threading import Lock
+from os_lock import new_os_lock
 from colorama import Fore, Back, Style, init
 from objects import Card
 from openinglead.openinglead import validate_lead
@@ -119,7 +120,7 @@ class Sample:
 
         # Strictly bounded, cross-request LRU caches for pure deterministic NN lookups
         # keyed by immutable (auction, seat, vuln, model) context -> hand bytes -> score/output.
-        self._cache_lock = Lock()
+        self._cache_lock = new_os_lock()
         self._bid_scores_cache = OrderedDict()        # max 32 contexts x 2048 hands (< 8 MiB cap)
         self._bid_scores_max_ctx = 32
         self._bid_scores_max_hands = 2048
@@ -129,6 +130,15 @@ class Sample:
         self._lead_scores_cache = OrderedDict()       # max 32 contexts x 2048 hands (< 5 MiB cap)
         self._lead_scores_max_ctx = 32
         self._lead_scores_max_hands = 2048
+
+    def for_request(self):
+        """Return a shallow per-request copy of this sampler (upstream v0.9.0.10 pattern).
+
+        Per-request setting overrides (e.g., /cuebid tuning) are isolated to the
+        returned copy so concurrent requests cannot mutate each other's sampler,
+        while the bounded, OS-lock-protected cross-request LRU caches stay shared.
+        """
+        return copy.copy(self)
 
     def _get_ctx_cache(self, outer_cache, ctx_key, max_ctx):
         ctx_dict = outer_cache.get(ctx_key)

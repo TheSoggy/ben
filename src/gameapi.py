@@ -2,11 +2,13 @@ import faulthandler
 faulthandler.enable()
 from gevent import monkey
 monkey.patch_all()
+import copy
 import gc
 import os
 import sys
 import platform
 import ctypes
+import gevent
 os.environ['FOR_DISABLE_CONSOLE_CTRL_HANDLER'] = 'T'
 # Just disables the warnings
 os.environ['TF_CPP_MIN_LOG_LEVEL'] = '3'
@@ -73,10 +75,39 @@ import logging
 from logging.handlers import TimedRotatingFileHandler
 from collections import OrderedDict
 from threading import BoundedSemaphore, Lock
+from os_lock import new_os_lock
 
 _BBA_PLAY_FEATURES_CACHE = OrderedDict()
 _BBA_PLAY_FEATURES_CACHE_MAX = 512
-_BBA_PLAY_FEATURES_LOCK = Lock()
+_BBA_PLAY_FEATURES_LOCK = new_os_lock()
+
+# Offload heavy CPU compute (/lead, /play, /claim) to gevent's native OS
+# threadpool while holding the cooperative gevent `model_lock_play` on the
+# greenlet. Because BridgeSolver (ctypes) and ONNX Runtime (C++) release the
+# GIL, running them in a threadpool thread frees the worker's gevent event loop
+# so fast /bid (~1.4 ms), /explain (~0.5 ms), /health and /metrics requests
+# are served immediately instead of head-of-line blocking behind /lead or /play.
+_OFFLOAD_PLAY = os.environ.get("BEN_OFFLOAD_PLAY", "1").strip().lower() not in ("0", "false", "no")
+
+
+def _run_in_threadpool(fn, *args, **kwargs):
+    """Run CPU-bound compute in gevent's OS threadpool when offloading is enabled."""
+    if _OFFLOAD_PLAY:
+        return gevent.get_hub().threadpool.apply(fn, args, kwargs)
+    return fn(*args, **kwargs)
+
+
+def request_models(tournament_arg=None):
+    """Return a shallow per-request copy of `models` with `matchpoint` set.
+
+    Matches upstream v0.9.0.10's per-request model isolation so concurrent IMP
+    and MP requests (or /explain calls) can never mutate or corrupt another
+    in-flight request's scoring mode.
+    """
+    req_models = copy.copy(models)
+    if tournament_arg:
+        req_models.matchpoint = tournament_arg.lower() == "mp"
+    return req_models
 
 
 def _get_bba_play_features(our_cc, their_cc, position_i, vuln, dealer_i, mp, auction, effective_verbose):
@@ -152,14 +183,15 @@ def get_execution_path():
     return os.getcwd()
 
 
-def _record_phase(phase, elapsed, timings):
+def _record_phase(phase, elapsed, timings, emit_prometheus=True):
     """Record a single phase observation to the histogram and (optionally) a per-request dict."""
-    BEN_PLAY_PHASE.labels(phase=phase).observe(elapsed)
+    if emit_prometheus:
+        BEN_PLAY_PHASE.labels(phase=phase).observe(elapsed)
     if timings is not None:
         timings[phase] = timings.get(phase, 0.0) + elapsed
 
 
-def play_api(dealer_i, vuln_ns, vuln_ew, hands, models, sampler, contract, strain_i, decl_i, auction, play, cardplayer_i, claim, features, verbose, timings=None):
+def play_api(dealer_i, vuln_ns, vuln_ew, hands, models, sampler, contract, strain_i, decl_i, auction, play, cardplayer_i, claim, features, verbose, timings=None, emit_prometheus=True):
     # `timings` is an optional dict — when provided, per-phase elapsed
     # seconds are accumulated under fixed keys (engine_init,
     # card_player_init, sampling, play_card) so the caller can log a
@@ -221,7 +253,7 @@ def play_api(dealer_i, vuln_ns, vuln_ew, hands, models, sampler, contract, strai
             print("PIMC", dummy_hand_str, lefty_hand_str, righty_hand_str, contract)
     else:
         pimc[2] = None
-    _record_phase("engine_init", time.monotonic() - _phase_t0, timings)
+    _record_phase("engine_init", time.monotonic() - _phase_t0, timings, emit_prometheus)
 
     _phase_t0 = time.monotonic()
     card_players = [
@@ -230,7 +262,7 @@ def play_api(dealer_i, vuln_ns, vuln_ew, hands, models, sampler, contract, strai
         CardPlayer(models, 2, righty_hand_str, dummy_hand_str, contract, is_decl_vuln, sampler, pimc[2], dds, verbose, auction=auction, dealer_i=dealer_i, decl_i=decl_i),
         CardPlayer(models, 3, decl_hand_str, dummy_hand_str, contract, is_decl_vuln, sampler, pimc[3], dds, verbose, auction=auction, dealer_i=dealer_i, decl_i=decl_i)
     ]
-    _record_phase("card_player_init", time.monotonic() - _phase_t0, timings)
+    _record_phase("card_player_init", time.monotonic() - _phase_t0, timings, emit_prometheus)
 
     # Clear sample cache at start of new hand
     sampler.clear_sample_cache()
@@ -351,14 +383,14 @@ def play_api(dealer_i, vuln_ns, vuln_ew, hands, models, sampler, contract, strai
                 # No obvious play, so we roll out
                 _phase_t0 = time.monotonic()
                 rollout_states, bidding_scores, c_hcp, c_shp, quality, probability_of_occurence, lead_scores, play_scores, logical_play_scores, discard_scores, worlds = sampler.init_rollout_states(trick_i, player_i, card_players, played_cards, player_cards_played, shown_out_suits, discards, features["aceking"], current_trick, opening_lead52, auction, card_players[player_i].hand_str, card_players[player_i].public_hand_str, [vuln_ns, vuln_ew], models, card_players[player_i].get_random_generator())
-                _record_phase("sampling", time.monotonic() - _phase_t0, timings)
+                _record_phase("sampling", time.monotonic() - _phase_t0, timings, emit_prometheus)
                 assert rollout_states[0].shape[0] > 0, "No samples for DDSolver"
 
                 card_players[player_i].check_pimc_constraints(trick_i, rollout_states, quality)
 
                 _phase_t0 = time.monotonic()
                 card_resp =  card_players[player_i].play_card(trick_i, leader_i, current_trick52, tricks52, rollout_states, worlds, bidding_scores, quality, probability_of_occurence, shown_out_suits, play_status, lead_scores, play_scores, logical_play_scores, discard_scores, features)
-                _record_phase("play_card", time.monotonic() - _phase_t0, timings)
+                _record_phase("play_card", time.monotonic() - _phase_t0, timings, emit_prometheus)
 
                 card_resp.hcp = c_hcp
                 card_resp.shape = c_shp
@@ -799,15 +831,16 @@ def init_worker_runtime():
         dds_max_threads = int(env_dds_threads)
     else:
         dds_max_threads = configuration.getint('dds', 'dds_max_threads', fallback=0)
-    # When auto-sizing (0) on a CPU-pinned worker (Linux sched_setaffinity),
-    # cap DDS threads to the worker's CPU affinity count so a 1-core worker
-    # does not allocate N-core transposition tables (~300-450 MiB/worker).
+    # When auto-sizing (0) on Linux, cap DDS threads to floor(affinity_cpus / workers)
+    # (minimum 1) so neither 1:1 pinned workers nor oversubscribed unpinned workers
+    # (workers > len(cpu_list)) allocate multi-core transposition tables per worker.
     if dds_max_threads == 0 and hasattr(os, "sched_getaffinity"):
         try:
             affinity_cpus = len(os.sched_getaffinity(0))
+            ben_workers = max(1, int(os.environ.get("BEN_WORKERS", "1")))
             if affinity_cpus > 0:
-                dds_max_threads = affinity_cpus
-        except OSError:
+                dds_max_threads = max(1, affinity_cpus // ben_workers)
+        except (OSError, ValueError):
             pass
     dds = DDSSolver(max_threads=dds_max_threads)
     print(f"DDSSolver enabled. Version {dds.version()} Max threads {dds_max_threads}")
@@ -1118,26 +1151,24 @@ def systems():
 
 @app.route('/bid')
 def bid():
-    prev_mp = models.matchpoint
     try:
         t_start = time.time()
+        req_models = request_models(request.args.get("tournament"))
+        req_sampler = sampler.for_request()
+        mp = req_models.matchpoint
         if request.args.get("dealno"):
             dealno = request.args.get("dealno")
             dealno = "{}-{}".format(dealno, datetime.datetime.now().strftime("%Y-%m-%d"))    
         else:
             dealno = "-{}".format(datetime.datetime.now().strftime("%Y-%m-%d"))  
-        mp = prev_mp
-        if request.args.get("tournament"):
-            mp = request.args.get("tournament").lower() == "mp"
-            models.matchpoint = mp
         details = request.args.get("details")
         # First we extract our hand
         hand = request.args.get("hand").replace('_','.').upper()
         if 'X' in hand:
             if '8' in hand or '9' in hand:
-                hand = replace_x(hand,get_random_generator(hand), "...", [], models.n_cards_play)
+                hand = replace_x(hand,get_random_generator(hand), "...", [], req_models.n_cards_play)
             else:
-                hand = replace_x(hand,get_random_generator(hand), "...", [], models.n_cards_bidding)
+                hand = replace_x(hand,get_random_generator(hand), "...", [], req_models.n_cards_bidding)
         seat = request.args.get("seat")
         # Vulnerability (absolute format: None, NS, EW, All/Both)
         v = request.args.get("vul")
@@ -1160,21 +1191,19 @@ def bid():
             print("Dealer: ",dealer)
             print("Seat: ",seat)
             print("Auction: ",auction)
-        if models.use_bba:
+        if req_models.use_bba:
             from bba.BBA import BBABotBid
             from bba import cc_registry
             # Local variables, never written back onto `models`: this is
             # per-request and `models` is shared by every request the worker is
-            # serving. (The `models.matchpoint = mp` above is the pattern not to
-            # copy — it is a cross-request race already, and one player's
-            # convention card bidding another player's hand would be a worse one.)
-            file_us = cc_registry.resolve(request.args.get("file_us"), models.bba_our_cc)
-            file_them = cc_registry.resolve(request.args.get("file_them"), models.bba_their_cc)
+            # serving.
+            file_us = cc_registry.resolve(request.args.get("file_us"), req_models.bba_our_cc)
+            file_them = cc_registry.resolve(request.args.get("file_them"), req_models.bba_their_cc)
             hint_bot = BBABotBid(file_us, file_them, position_i, hand, vuln, dealer_i, mp, verbose)
             explanations = None
         else:
 
-            hint_bot = BotBid(vuln, hand, models, sampler, position_i, dealer_i, dds, False, verbose)
+            hint_bot = BotBid(vuln, hand, req_models, req_sampler, position_i, dealer_i, dds, False, verbose)
             explanations, bba_controlled, preempted = hint_bot.explain_auction(auction)
             hint_bot.bba_is_controlling = bba_controlled
         with lock_timed(model_lock_bid, "bid"):
@@ -1192,7 +1221,7 @@ def bid():
         # Add explanation for the recommended bid
         try:
             auction_with_bid = auction + [bid.bid]
-            if models.use_bba:
+            if req_models.use_bba:
                 explanation, alert = hint_bot.explain_last_bid(auction_with_bid)
             else:
                 explanation, alert = hint_bot.bbabot.explain_last_bid(auction_with_bid)
@@ -1214,32 +1243,28 @@ def bid():
     except Exception as e:
         handle_exception(e)
         error_message = "An error occurred: {}".format(str(e))
-        return jsonify({"error": error_message}), 400  # HTTP status code 500 for internal server error    
-    finally:
-        models.matchpoint = prev_mp
+        return jsonify({"error": error_message}), 400  # HTTP status code 500 for internal server error
     
 @app.route('/lead')
 def lead():
-    prev_mp = models.matchpoint
     try:
         t_start = time.time()
+        req_models = request_models(request.args.get("tournament"))
+        req_sampler = sampler.for_request()
+        mp = req_models.matchpoint
         if request.args.get("dealno"):
             dealno = request.args.get("dealno")
             dealno = "{}-{}".format(dealno, datetime.datetime.now().strftime("%Y-%m-%d"))    
         else:
             dealno = "-{}".format(datetime.datetime.now().strftime("%Y-%m-%d"))   
-        mp = prev_mp
-        if request.args.get("tournament"):
-            mp = request.args.get("tournament").lower() == "mp"
-            models.matchpoint = mp
         # First we extract our hand and seat
         hand = request.args.get("hand").replace('_','.').upper()
         details = request.args.get("details")
         if 'X' in hand:
             if '8' in hand or '9' in hand:
-                hand = replace_x(hand,get_random_generator(hand), "...", [], models.n_cards_play)
+                hand = replace_x(hand,get_random_generator(hand), "...", [], req_models.n_cards_play)
             else:
-                hand = replace_x(hand,get_random_generator(hand), "...", [], models.n_cards_bidding)
+                hand = replace_x(hand,get_random_generator(hand), "...", [], req_models.n_cards_bidding)
             print(hand)
         seat = request.args.get("seat")
         # Vulnerability (absolute format: None, NS, EW, All/Both)
@@ -1268,16 +1293,16 @@ def lead():
 
         # Find ace and kings
         aceking = {}
-        if models.use_bba_to_count_aces:
+        if req_models.use_bba_to_count_aces:
             from bba.BBA import BBABotBid
-            bba_bot = BBABotBid(models.bba_our_cc, models.bba_their_cc, position, hand, vuln, dealer_i, models.matchpoint, effective_verbose)
+            bba_bot = BBABotBid(req_models.bba_our_cc, req_models.bba_their_cc, position, hand, vuln, dealer_i, mp, effective_verbose)
             aceking = bba_bot.find_aces(auction)
             if verbose:
                 bba_bot.get_sample(auction)
 
-        hint_bot = BotLead(vuln, hand, models, sampler, position, dealer_i, dds, effective_verbose)
+        hint_bot = BotLead(vuln, hand, req_models, req_sampler, position, dealer_i, dds, effective_verbose)
         with lock_timed(model_lock_play, "play"):
-            card_resp = hint_bot.find_opening_lead(auction, aceking)
+            card_resp = _run_in_threadpool(hint_bot.find_opening_lead, auction, aceking)
         user = request.args.get("user")
         #card_resp.who = user
         print("Leading:", card_resp.card.symbol())
@@ -1296,25 +1321,21 @@ def lead():
         handle_exception(e)
         error_message = "An error occurred: {}".format(str(e))
         return jsonify({"error": error_message}), 400  # HTTP status code 500 for internal server error
-    finally:
-        models.matchpoint = prev_mp
 
 
 @app.route('/play')
 @limiter.limit("10000/hour;100/minute", exempt_when=is_internal_request)
 def play():
-    prev_mp = models.matchpoint
     try:
         t_start = time.time()
+        req_models = request_models(request.args.get("tournament"))
+        req_sampler = sampler.for_request()
+        mp = req_models.matchpoint
         if request.args.get("dealno"):
             dealno = request.args.get("dealno")
             dealno = "{}-{}".format(dealno, datetime.datetime.now().strftime("%Y-%m-%d"))    
         else:
             dealno = "-{}".format(datetime.datetime.now().strftime("%Y-%m-%d"))        
-        mp = prev_mp
-        if request.args.get("tournament"):
-            mp = request.args.get("tournament").lower() == "mp"
-            models.matchpoint = mp
         # First we extract the hands and seat
         hand_str = request.args.get("hand").replace('_','.')
         dummy_str = request.args.get("dummy").replace('_','.')
@@ -1329,9 +1350,9 @@ def play():
             return json.dumps(result)
         if 'X' in hand_str:
             if '8' in hand_str or '9' in hand_str:
-                hand_str = replace_x(hand_str,get_random_generator(hand_str), dummy_str, cards, models.n_cards_play)
+                hand_str = replace_x(hand_str,get_random_generator(hand_str), dummy_str, cards, req_models.n_cards_play)
             else:
-                hand_str = replace_x(hand_str,get_random_generator(hand_str), dummy_str, cards, models.n_cards_bidding)
+                hand_str = replace_x(hand_str,get_random_generator(hand_str), dummy_str, cards, req_models.n_cards_bidding)
             print(hand_str)
         if hand_str == dummy_str:
             result = {"message":"Hand and dummy are identical"}
@@ -1423,10 +1444,10 @@ def play():
         # Find ace and kings
         features = {}
         aceking = {}
-        if models.use_bba_to_count_aces:
+        if req_models.use_bba_to_count_aces:
             with phase_timed("bba_aceking", timings):
                 aceking, explanation, preempted = _get_bba_play_features(
-                    models.bba_our_cc, models.bba_their_cc, position_i, vuln, dealer_i, models.matchpoint, auction, effective_verbose
+                    req_models.bba_our_cc, req_models.bba_their_cc, position_i, vuln, dealer_i, mp, auction, effective_verbose
                 )
                 features["aceking"] = aceking
                 features["Explanation"] = explanation
@@ -1438,7 +1459,15 @@ def play():
         _phase_t0 = time.monotonic()
         with lock_timed(model_lock_play, "play"):
             timings["lock_wait"] = time.monotonic() - _phase_t0
-            card_resp, player_i, msg =  play_api(dealer_i, vuln[0], vuln[1], hands, models, sampler, contract, strain_i, decl_i, auction, cards, cardplayer, False, features, effective_verbose, timings=timings)
+            card_resp, player_i, msg = _run_in_threadpool(
+                play_api,
+                dealer_i, vuln[0], vuln[1], hands, req_models, req_sampler,
+                contract, strain_i, decl_i, auction, cards, cardplayer,
+                False, features, effective_verbose, timings, False,
+            )
+        for _p_name, _p_elapsed in timings.items():
+            if _p_name not in ("bba_aceking", "lock_wait"):
+                BEN_PLAY_PHASE.labels(phase=_p_name).observe(_p_elapsed)
         print("Playing:", card_resp.card.symbol(), msg)
         result = card_resp.to_dict()
         if not details:
@@ -1448,7 +1477,7 @@ def play():
             if "hcp" in result: del result["hcp"]
         result["player"] = cardplayer
         result["matchpoint"] = mp
-        result["MP_or_IMP"] = models.use_real_imp_or_mp
+        result["MP_or_IMP"] = req_models.use_real_imp_or_mp
         if record:
             calculations = {"hand":hand_str, "dummy":dummy_str, "vuln":vuln, "dealer":dealer, "seat":seat, "auction":auction, "play":result}
             logger.info(f"Calculations play: {json.dumps(calculations)}")
@@ -1462,8 +1491,6 @@ def play():
         handle_exception(e)
         error_message = "An error occurred: {}".format(str(e))
         return jsonify({"error": error_message}), 400  # HTTP status code 500 for internal server error
-    finally:
-        models.matchpoint = prev_mp
 
 def get_binary_contract(position, vuln, hand_str, dummy_str, n_cards=32):
     X = np.zeros(2 + 2 * n_cards, dtype=np.float16)
@@ -1510,9 +1537,11 @@ def cuebidscores():
 @app.route('/cuebid', methods=['POST'])
 def cuebid():
     t_start = time.time()
-    # Override defaults as cuebids must finish 8 boards within 9 mins
-    sampler.no_samples_when_no_search = True
-    sampler.sample_boards_for_auction = 5000
+    req_models = request_models()
+    req_sampler = sampler.for_request()
+    # Override defaults on the per-request sampler copy as cuebids must finish 8 boards within 9 mins
+    req_sampler.no_samples_when_no_search = True
+    req_sampler.sample_boards_for_auction = 5000
     data = request.get_json()
     # log request to log file
 
@@ -1535,11 +1564,11 @@ def cuebid():
 
     vuln = [vuln_ns, vuln_ew]
 
-    if models.use_bba:
+    if req_models.use_bba:
         from bba.BBA import BBABotBid
-        hint_bot = BBABotBid(models.bba_our_cc, models.bba_their_cc, position_i, hand, vuln, dealer_i, models.matchpoint, verbose)
+        hint_bot = BBABotBid(req_models.bba_our_cc, req_models.bba_their_cc, position_i, hand, vuln, dealer_i, req_models.matchpoint, verbose)
     else:
-        hint_bot = BotBid(vuln, hand, models, sampler, position_i, dealer_i, dds, False, verbose)
+        hint_bot = BotBid(vuln, hand, req_models, req_sampler, position_i, dealer_i, dds, False, verbose)
         explanations, bba_controlled, preempted = hint_bot.explain_auction(auction, dealer_i)
         hint_bot.bba_is_controlling = bba_controlled
     with lock_timed(model_lock_bid, "bid"):
@@ -1565,7 +1594,8 @@ def cuebid():
 @app.route('/explain')
 def explain():
     t_start = time.time()
-    if not models.use_bba:
+    req_models = request_models(request.args.get("tournament"))
+    if not req_models.use_bba:
         return json.dumps({"explanation": "Bid explanation requires BBA module (use_bba = True in config)", "Alert": False}), 200
     from bba.BBA import BBABotBid
     # First we extract the hands and seat
@@ -1573,10 +1603,7 @@ def explain():
     # Vulnerability (absolute format: None, NS, EW, All/Both)
     v = request.args.get("vul")
     vuln = parse_vuln(v)
-    mp = models.matchpoint
-    if request.args.get("tournament"):
-        mp = request.args.get("tournament").lower() == "mp"
-        models.matchpoint = mp
+    mp = req_models.matchpoint
     # And finally we deduct our position
     position_i = dealer_enum[seat]
     dealer = request.args.get("dealer")
@@ -1585,8 +1612,8 @@ def explain():
     # An explanation must be read against the card the auction was *bid* under,
     # so the caller passes the table's pair here exactly as it does to `/bid`.
     # Local variables for the same reason they are there.
-    file_us = cc_registry.resolve(request.args.get("file_us"), models.bba_our_cc)
-    file_them = cc_registry.resolve(request.args.get("file_them"), models.bba_their_cc)
+    file_us = cc_registry.resolve(request.args.get("file_us"), req_models.bba_our_cc)
+    file_them = cc_registry.resolve(request.args.get("file_them"), req_models.bba_their_cc)
     if verbose:
         print("file_us", file_us, "file_them", file_them)
     bot = BBABotBid(file_us, file_them, position_i, "KJ53.KJ7.AT92.K5", vuln, dealer_i, mp, verbose)
@@ -1604,7 +1631,8 @@ def explain():
 @app.route('/explain_auction')
 def explain_auction():
     t_start = time.time()
-    if not models.use_bba:
+    req_models = request_models(request.args.get("tournament"))
+    if not req_models.use_bba:
         return json.dumps({"explanation": "Auction explanation requires BBA module (use_bba = True in config)", "Alert": False}), 200
     from bba.BBA import BBABotBid
     # First we extract the hands and seat
@@ -1612,10 +1640,7 @@ def explain_auction():
     # Vulnerability (absolute format: None, NS, EW, All/Both)
     v = request.args.get("vul")
     vuln = parse_vuln(v)
-    mp = models.matchpoint
-    if request.args.get("tournament"):
-        mp = request.args.get("tournament").lower() == "mp"
-        models.matchpoint = mp
+    mp = req_models.matchpoint
     # And finally we deduct our position
     position_i = dealer_enum[seat]
     dealer = request.args.get("dealer")
@@ -1624,8 +1649,8 @@ def explain_auction():
     # An explanation must be read against the card the auction was *bid* under,
     # so the caller passes the table's pair here exactly as it does to `/bid`.
     # Local variables for the same reason they are there.
-    file_us = cc_registry.resolve(request.args.get("file_us"), models.bba_our_cc)
-    file_them = cc_registry.resolve(request.args.get("file_them"), models.bba_their_cc)
+    file_us = cc_registry.resolve(request.args.get("file_us"), req_models.bba_our_cc)
+    file_them = cc_registry.resolve(request.args.get("file_them"), req_models.bba_their_cc)
     if verbose:
         print("file_us", file_us, "file_them", file_them)
     bot = BBABotBid(file_us, file_them, position_i, "KJ53.KJ7.AT92.K5", vuln, dealer_i, mp, verbose)
@@ -1830,9 +1855,16 @@ def claim():
         result = {"tricks": claim}
         # Find ace and kings, when defending
         aceking = {}
+        req_models = request_models(request.args.get("tournament"))
+        req_sampler = sampler.for_request()
 
         with lock_timed(model_lock_play, "play"):
-            card_resp, player_i, msg =  play_api(dealer_i, vuln[0], vuln[1], hands, models, sampler, contract, strain_i, decl_i, auction, cards, cardplayer, claim, aceking, verbose)
+            card_resp, player_i, msg = _run_in_threadpool(
+                play_api,
+                dealer_i, vuln[0], vuln[1], hands, req_models, req_sampler,
+                contract, strain_i, decl_i, auction, cards, cardplayer,
+                claim, aceking, verbose, None, False,
+            )
         result["result"] = msg
         if record: 
             calculations = {"hand":hand_str, "dummy":dummy_str, "vuln":vuln, "dealer":dealer, "seat":seat, "auction":auction, "play":result, "claim":claim}
@@ -2011,10 +2043,9 @@ def autoplay():
         if 'tensorflow' in sys.modules:
             sys.modules['tensorflow'].random.set_seed(hash_integer)
 
-        mp = models.matchpoint      
-        if request.args.get("tournament"):
-            mp = request.args.get("tournament").lower() == "mp"
-            models.matchpoint = mp
+        req_models = request_models(request.args.get("tournament"))
+        req_sampler = sampler.for_request()
+        mp = req_models.matchpoint
 
         # Get dealer and vulnerability from parameters or board number
         if dealer_param:
@@ -2099,11 +2130,11 @@ def autoplay():
                 hand = hands[current_bidder]
                 vuln = [vuln_ns, vuln_ew]
 
-                if models.use_bba:
+                if req_models.use_bba:
                     from bba.BBA import BBABotBid
-                    hint_bot = BBABotBid(models.bba_our_cc, models.bba_their_cc, current_bidder, hand, vuln, dealer_i, models.matchpoint, False)
+                    hint_bot = BBABotBid(req_models.bba_our_cc, req_models.bba_their_cc, current_bidder, hand, vuln, dealer_i, mp, False)
                 else:
-                    hint_bot = BotBid(vuln, hand, models, sampler, current_bidder, dealer_i, dds, False, False)
+                    hint_bot = BotBid(vuln, hand, req_models, req_sampler, current_bidder, dealer_i, dds, False, False)
                     # Initialize bbabot by calling explain_auction (needed for explain_last_bid)
                     try:
                         hint_bot.explain_auction(auction)
@@ -2238,14 +2269,14 @@ def autoplay():
         # Get opening lead
         # Need to find aces first if using BBA
         aceking = {}
-        if models.use_bba:
+        if req_models.use_bba:
             from bba.BBA import BBABotBid
-            bba_bot = BBABotBid(models.bba_our_cc, models.bba_their_cc, leader_nesw, hands[leader_nesw], vuln, dealer_i, models.matchpoint, False)
+            bba_bot = BBABotBid(req_models.bba_our_cc, req_models.bba_their_cc, leader_nesw, hands[leader_nesw], vuln, dealer_i, mp, False)
             aceking = bba_bot.find_aces(auction)
 
         with lock_timed(model_lock_play, "play"):
-            lead_bot = BotLead(vuln, hands[leader_nesw], models, sampler, leader_nesw, dealer_i, dds, False)
-            lead_resp = lead_bot.find_opening_lead(auction, aceking)
+            lead_bot = BotLead(vuln, hands[leader_nesw], req_models, req_sampler, leader_nesw, dealer_i, dds, False)
+            lead_resp = _run_in_threadpool(lead_bot.find_opening_lead, auction, aceking)
 
         opening_lead = lead_resp.card.code()
         play_cards.append(deck52.decode_card(opening_lead))
@@ -2297,14 +2328,14 @@ def autoplay():
                 print(f"[Autoplay] PIMC (defender) enabled")
 
         card_players = [
-            CardPlayer(models, 0, lefty_hand_str, dummy_hand_str, contract, is_decl_vuln, sampler, pimc[0], dds, verbose, auction=auction, dealer_i=dealer_i, decl_i=decl_i),
-            CardPlayer(models, 1, dummy_hand_str, decl_hand_str, contract, is_decl_vuln, sampler, pimc[1], dds, verbose, auction=auction, dealer_i=dealer_i, decl_i=decl_i),
-            CardPlayer(models, 2, righty_hand_str, dummy_hand_str, contract, is_decl_vuln, sampler, pimc[2], dds, verbose, auction=auction, dealer_i=dealer_i, decl_i=decl_i),
-            CardPlayer(models, 3, decl_hand_str, dummy_hand_str, contract, is_decl_vuln, sampler, pimc[3], dds, verbose, auction=auction, dealer_i=dealer_i, decl_i=decl_i)
+            CardPlayer(req_models, 0, lefty_hand_str, dummy_hand_str, contract, is_decl_vuln, req_sampler, pimc[0], dds, verbose, auction=auction, dealer_i=dealer_i, decl_i=decl_i),
+            CardPlayer(req_models, 1, dummy_hand_str, decl_hand_str, contract, is_decl_vuln, req_sampler, pimc[1], dds, verbose, auction=auction, dealer_i=dealer_i, decl_i=decl_i),
+            CardPlayer(req_models, 2, righty_hand_str, dummy_hand_str, contract, is_decl_vuln, req_sampler, pimc[2], dds, verbose, auction=auction, dealer_i=dealer_i, decl_i=decl_i),
+            CardPlayer(req_models, 3, decl_hand_str, dummy_hand_str, contract, is_decl_vuln, req_sampler, pimc[3], dds, verbose, auction=auction, dealer_i=dealer_i, decl_i=decl_i)
         ]
 
         # Clear sample cache at start of new hand
-        sampler.clear_sample_cache()
+        req_sampler.clear_sample_cache()
 
         # Play all 13 tricks
         player_cards_played = [[] for _ in range(4)]
@@ -2374,21 +2405,21 @@ def autoplay():
 
                 try:
                     with lock_timed(model_lock_play, "play"):
-                        rollout_states, bidding_scores, c_hcp, c_shp, quality, probability_of_occurence, lead_scores, play_scores, logical_play_scores, discard_scores, worlds = sampler.init_rollout_states(
-                            trick_i, cardplayer_i, card_players, played_cards, player_cards_played,
-                            shown_out_suits, discards, features["aceking"], current_trick, opening_lead,
-                            auction, card_players[cardplayer_i].hand_str, card_players[cardplayer_i].public_hand_str,
-                            [vuln_ns, vuln_ew], models, card_players[cardplayer_i].get_random_generator()
-                        )
-
-                        card_players[cardplayer_i].check_pimc_constraints(trick_i, rollout_states, quality)
-
-                        card_resp = card_players[cardplayer_i].play_card(
-                            trick_i, leader_i, current_trick52, tricks52,
-                            rollout_states, worlds, bidding_scores, quality, probability_of_occurence,
-                            shown_out_suits, play_status, lead_scores, play_scores,
-                            logical_play_scores, discard_scores, features
-                        )
+                        def _step_play():
+                            rollout_states, bidding_scores, c_hcp, c_shp, quality, probability_of_occurence, lead_scores, play_scores, logical_play_scores, discard_scores, worlds = req_sampler.init_rollout_states(
+                                trick_i, cardplayer_i, card_players, played_cards, player_cards_played,
+                                shown_out_suits, discards, features["aceking"], current_trick, opening_lead,
+                                auction, card_players[cardplayer_i].hand_str, card_players[cardplayer_i].public_hand_str,
+                                [vuln_ns, vuln_ew], req_models, card_players[cardplayer_i].get_random_generator()
+                            )
+                            card_players[cardplayer_i].check_pimc_constraints(trick_i, rollout_states, quality)
+                            return card_players[cardplayer_i].play_card(
+                                trick_i, leader_i, current_trick52, tricks52,
+                                rollout_states, worlds, bidding_scores, quality, probability_of_occurence,
+                                shown_out_suits, play_status, lead_scores, play_scores,
+                                logical_play_scores, discard_scores, features
+                            )
+                        card_resp = _run_in_threadpool(_step_play)
                 except Exception as e:
                     # Log the actual error for debugging
                     print(f"[Autoplay] Error in card play at trick {trick_i}, player {cardplayer_i}: {type(e).__name__}: {e}")

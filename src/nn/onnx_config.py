@@ -25,6 +25,14 @@ import os
 import numpy as np
 import onnxruntime as ort
 
+# Disable ORT's OneDsTelemetry at import time: on macOS (and post-fork workers),
+# OneDsTelemetry::~OneDsTelemetry() -> sqlite3_exec() -> _os_log_preferences_refresh()
+# can SIGSEGV during C++ static teardown on worker exit.
+try:
+    ort.disable_telemetry_events()
+except Exception:
+    pass
+
 _SHARED_ALLOCATOR_REGISTERED = False
 _SESSION_CACHE: dict[str, ort.InferenceSession] = {}
 _RO_PLAIN: ort.RunOptions | None = None

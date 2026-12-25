@@ -1,11 +1,11 @@
 from collections import OrderedDict
-from threading import Lock
 import numpy as np
 from bidding import bidding
+from os_lock import new_os_lock
 
 _BINFO_SINGLE_CACHE = OrderedDict()
 _BINFO_SINGLE_CACHE_MAX = 2048
-_BINFO_SINGLE_LOCK = Lock()
+_BINFO_SINGLE_LOCK = new_os_lock()
 
 
 def predict_binfo_single_cached(n_steps, auction, nesw_i, hand, vuln, models):
