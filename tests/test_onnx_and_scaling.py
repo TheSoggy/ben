@@ -316,3 +316,16 @@ def test_bba_close_long_auction_caps_at_53():
     # Redoubled -> strips XX and closes doubled
     redoubled = ["1C", "X", "XX"]
     assert BBABotBid.close_long_auction(redoubled)[-4:] == ["X", "PASS", "PASS", "PASS"]
+
+
+# ---------------------------------------------------------------------------
+# 7. Lean API runtime: gameapi boots without absl/tensorflow installed
+# ---------------------------------------------------------------------------
+
+
+def test_gameapi_source_guards_absl_import():
+    """gameapi.py must not require absl-py (TensorFlow transitive) at import time."""
+    src = (REPO_ROOT / "src" / "gameapi.py").read_text(encoding="utf-8")
+    assert "try:\n    import absl.logging" in src
+    assert "except ImportError:" in src
+

@@ -26,12 +26,14 @@ warnings.filterwarnings("ignore")
 # Set logging level to suppress warnings
 logging.getLogger().setLevel(logging.ERROR)
 
-# Configure absl logging to suppress logs
-import absl.logging
-# Suppress Abseil logs
-absl.logging.get_absl_handler().python_handler.stream = open(os.devnull, 'w')
-absl.logging.set_verbosity(absl.logging.FATAL)
-absl.logging.set_stderrthreshold(absl.logging.FATAL)
+# Configure absl logging to suppress TensorFlow/Abseil logs when installed
+try:
+    import absl.logging
+    absl.logging.get_absl_handler().python_handler.stream = open(os.devnull, 'w')
+    absl.logging.set_verbosity(absl.logging.FATAL)
+    absl.logging.set_stderrthreshold(absl.logging.FATAL)
+except ImportError:
+    pass
 
 import psutil
 

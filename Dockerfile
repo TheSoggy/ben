@@ -1,11 +1,17 @@
 # Ben AI Bridge Engine
-# Python 3.12 + TensorFlow + .NET 10 runtime
+# Python 3.12 + ONNX Runtime + .NET 10 runtime
 # Layer order optimized for cache hits: system → pip → models (rare) → code (frequent)
 FROM docker.io/ubuntu:24.04
 
+# Bump OS_PATCH_DATE to bust BuildKit's cache and pull fresh Ubuntu 24.04
+# security updates via `apt-get upgrade`.
+ARG OS_PATCH_DATE=2026-12-26
+
 # Install system deps: Python 3.12, libdds, build tools
-RUN apt-get update && \
-    apt-get -y install --no-install-recommends \
+RUN : "${OS_PATCH_DATE}" && \
+    apt-get update && \
+    DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends && \
+    DEBIAN_FRONTEND=noninteractive apt-get -y install --no-install-recommends \
       python3.12 python3.12-venv python3-pip python3.12-dev \
       gcc g++ build-essential \
       libboost-thread-dev libdds-dev \
@@ -34,9 +40,9 @@ ENV PYTHONNET_RUNTIME=coreclr
 
 WORKDIR /app
 
-# Install Python dependencies — cached unless requirements.txt changes
-COPY requirements.txt .
-RUN python3.12 -m pip install --break-system-packages --no-cache-dir -r requirements.txt && \
+# Install lean production API dependencies — cached unless requirements-api.txt changes
+COPY requirements-api.txt .
+RUN python3.12 -m pip install --break-system-packages --no-cache-dir -r requirements-api.txt && \
     apt-get purge -y --auto-remove gcc g++ build-essential python3.12-dev && \
     rm -rf /var/lib/apt/lists/*
 
@@ -83,10 +89,6 @@ ADD src/bba /app/bba/
 ADD src/pimc /app/pimc/
 ADD src/suitc /app/suitc/
 ADD src/openinglead /app/openinglead/
-ADD bin /app/bin/
-ADD src/config /app/config/
-ADD models /app/models/
-COPY "BBA/CC/" "/app/BBA/CC/"
 ADD start_ben_all.sh /app/
 
 # BBA imports from "src.objects" — create symlink so /app/src -> /app
