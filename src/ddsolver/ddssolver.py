@@ -62,10 +62,10 @@ class DDSSolver:
         remaining = sum(1 for c in pbn if c not in '. ')
         return (52 - remaining - len(current_trick)) // 4 + 1
 
-    def solve(self, strain_i, leader_i, current_trick, hands_pbn, solutions, purpose=""):
+    def solve(self, strain_i, leader_i, current_trick, hands_pbn, solutions, purpose="", leads=None):
         if self._fallback:
-            return self._fallback.solve(strain_i, leader_i, current_trick, hands_pbn, solutions, purpose)
-        trick = self._trick_number(hands_pbn, current_trick)
+            return self._fallback.solve(strain_i, leader_i, current_trick, hands_pbn, solutions, purpose, leads=leads)
+        trick = self._trick_number(hands_pbn, leads[:1] if leads else current_trick)
         label = f'ddss_solve_t{trick:02d}_{purpose}' if purpose else f'ddss_solve_t{trick:02d}'
         with ModelTimer.time_call(label, items=len(hands_pbn)):
             results = self._solve_helper(strain_i, leader_i, current_trick,
