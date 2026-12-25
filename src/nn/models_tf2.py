@@ -116,13 +116,17 @@ class Models:
         self.n_cards_play = n_cards_play
         self.bidder_model = bidder_model
         self.opponent_model = opponent_model
-        self.contract_model = contract_model
-        self.trick_model = trick_model
+        self._contract_model = contract_model if not callable(contract_model) else None
+        self._contract_model_loader = contract_model if callable(contract_model) else None
+        self._trick_model = trick_model if not callable(trick_model) else None
+        self._trick_model_loader = trick_model if callable(trick_model) else None
         self.binfo_model = binfo_model
         self.lead_suit_model = lead_suit_model
         self.lead_nt_model = lead_nt_model
-        self.sd_model = sd_model
-        self.sd_model_no_lead = sd_model_no_lead
+        self._sd_model = sd_model if not callable(sd_model) else None
+        self._sd_model_loader = sd_model if callable(sd_model) else None
+        self._sd_model_no_lead = sd_model_no_lead if not callable(sd_model_no_lead) else None
+        self._sd_model_no_lead_loader = sd_model_no_lead if callable(sd_model_no_lead) else None
         self.player_models = player_models
         self._lead_threshold = lead_threshold
         self._search_threshold = search_threshold
@@ -247,8 +251,56 @@ class Models:
         self.reward_lead_partner_suit = reward_lead_partner_suit
         self.trump_lead_penalty = trump_lead_penalty
 
+    @property
+    def contract_model(self):
+        if self._contract_model is None and self._contract_model_loader is not None:
+            self._contract_model = self._contract_model_loader()
+            self._contract_model_loader = None
+        return self._contract_model
+
+    @contract_model.setter
+    def contract_model(self, value):
+        self._contract_model = value
+        self._contract_model_loader = None
+
+    @property
+    def trick_model(self):
+        if self._trick_model is None and self._trick_model_loader is not None:
+            self._trick_model = self._trick_model_loader()
+            self._trick_model_loader = None
+        return self._trick_model
+
+    @trick_model.setter
+    def trick_model(self, value):
+        self._trick_model = value
+        self._trick_model_loader = None
+
+    @property
+    def sd_model(self):
+        if self._sd_model is None and self._sd_model_loader is not None:
+            self._sd_model = self._sd_model_loader()
+            self._sd_model_loader = None
+        return self._sd_model
+
+    @sd_model.setter
+    def sd_model(self, value):
+        self._sd_model = value
+        self._sd_model_loader = None
+
+    @property
+    def sd_model_no_lead(self):
+        if self._sd_model_no_lead is None and self._sd_model_no_lead_loader is not None:
+            self._sd_model_no_lead = self._sd_model_no_lead_loader()
+            self._sd_model_no_lead_loader = None
+        return self._sd_model_no_lead
+
+    @sd_model_no_lead.setter
+    def sd_model_no_lead(self, value):
+        self._sd_model_no_lead = value
+        self._sd_model_no_lead_loader = None
+
     def warm_up(self) -> None:
-        """Trigger ``@tf.function`` tracing for every neural-net predictor.
+        """Trigger ``@tf.function`` tracing for every eagerly-loaded neural-net predictor.
 
         Concurrent first-calls to a ``@tf.function`` can race on the trace
         cache and corrupt state — this is why ``model_lock_play`` exists and
@@ -277,9 +329,15 @@ class Models:
             except Exception as exc:  # noqa: BLE001 — boot must not abort
                 log.warning("ben warmup: %s skipped (%s)", label, exc)
 
-        # Player models — input signature [None, None, 298]. Both
-        # pred_fun and next_cards_softmax are ``@tf.function``-wrapped and
-        # need separate traces.
+        def _last_dim(m, default: int) -> int:
+            inner = getattr(m, "model", None)
+            shape = getattr(inner, "input_shape", None)
+            if isinstance(shape, (tuple, list)) and shape and isinstance(shape[-1], int):
+                return shape[-1]
+            return default
+
+        # Player models — input signature [None, None, 298].
+        # next_cards_softmax shares pred_fun_tf when next_cards_softmax_tf is absent.
         if self.player_models:
             x_play = np.zeros((1, 1, 298), dtype=f16)
             for i, m in enumerate(self.player_models):
@@ -287,35 +345,41 @@ class Models:
                     f"player[{i}].pred_fun",
                     lambda m=m, x=x_play: m.pred_fun(x),
                 )
-                if hasattr(m, "next_cards_softmax"):
+                if hasattr(m, "next_cards_softmax_tf"):
                     _safe(
                         f"player[{i}].next_cards_softmax",
                         lambda m=m, x=x_play: m.next_cards_softmax(x),
                     )
 
-        # Bidder + opponent: [None, None, None] — any 3D float16 traces it.
-        x_bid = np.zeros((1, 1, 1), dtype=f16)
+        # Bidder + opponent: match actual feature dim (e.g. 193) so the trace succeeds.
+        seen_bidders = set()
         for label, m in (("bidder", self.bidder_model), ("opponent", self.opponent_model)):
-            if m is not None:
+            if m is not None and id(m) not in seen_bidders:
+                seen_bidders.add(id(m))
+                dim = _last_dim(m, 193)
+                x_bid = np.zeros((1, 1, dim), dtype=f16)
                 _safe(
                     f"{label}.pred_fun_seq",
                     lambda m=m, x=x_bid: m.pred_fun_seq(x),
                 )
 
-        # BidInfo: [None, None, None]
+        # BidInfo: match actual feature dim (e.g. 193)
         if self.binfo_model is not None:
+            dim = _last_dim(self.binfo_model, 193)
+            x_binfo = np.zeros((1, 1, dim), dtype=f16)
             _safe(
                 "binfo.pred_fun",
-                lambda: self.binfo_model.pred_fun(x_bid),
+                lambda: self.binfo_model.pred_fun(x_binfo),
             )
 
-        # Lead single-dummy: [None, None, 298]
-        x_sd = np.zeros((1, 1, 298), dtype=f16)
-        for label, m in (
-            ("sd_model", self.sd_model),
-            ("sd_model_no_lead", self.sd_model_no_lead),
+        # Lead single-dummy: only warm up if eagerly loaded (do not trigger lazy load)
+        for label, m, default_dim in (
+            ("sd_model", self._sd_model, 165),
+            ("sd_model_no_lead", self._sd_model_no_lead, 133),
         ):
             if m is not None:
+                dim = _last_dim(m, default_dim)
+                x_sd = np.zeros((1, dim), dtype=f16)
                 _safe(
                     f"{label}.pred_fun",
                     lambda m=m, x=x_sd: m.pred_fun(x),
@@ -334,18 +398,17 @@ class Models:
                     lambda m=m, x=x_leader, b=b_leader: m.pred_fun(x, b),
                 )
 
-        # Contract: [None, 50]
-        if self.contract_model is not None:
+        # Contract & Trick: only warm up if eagerly loaded
+        if self._contract_model is not None:
             _safe(
                 "contract.pred_fun",
-                lambda: self.contract_model.pred_fun(np.zeros((1, 50), dtype=f16)),
+                lambda: self._contract_model.pred_fun(np.zeros((1, 50), dtype=f16)),
             )
 
-        # Trick: [None, 55]
-        if self.trick_model is not None:
+        if self._trick_model is not None:
             _safe(
                 "trick.pred_fun",
-                lambda: self.trick_model.pred_fun(np.zeros((1, 55), dtype=f16)),
+                lambda: self._trick_model.pred_fun(np.zeros((1, 55), dtype=f16)),
             )
 
     @classmethod
@@ -519,37 +582,75 @@ class Models:
         ns = int(conf['models']['ns'])
         ew = int(conf['models']['ew'])
 
-        # Specify D then C as preference. Use "my_app_temp" as the subdir name.
-        # You can change "my_app_temp" to whatever you like.
-        auto_selected_path = find_best_temp_drive(
-            temp_subdir_name="BEN_model_temp_storage"
-        )
-
-        path_provider = IsolatedModelPathProvider(base_temp_storage_path=auto_selected_path)
-        bidder_model = Bidder('bidder', path_provider.get_path(os.path.join(base_path, conf['bidding']['bidder'])), alert_supported=alert_supported)
-        if conf.has_section('bidding') and conf.get('bidding', 'opponent', fallback=None) not in ('none', None):
-            opponent_model = Bidder('opponent', path_provider.get_path(os.path.join(base_path, conf['bidding']['opponent'])),alert_supported=alert_supported)
+        # Copying ~130 MB of read-only .keras archives into /tmp per worker was a
+        # Windows file-locking workaround. On POSIX (Linux/macOS), concurrent
+        # read-only opens are safe and share the OS page cache instead of
+        # duplicating files in /tmp (which also counts against Docker cgroup RAM).
+        if os.name == 'posix':
+            def _resolve_path(p):
+                if not os.path.exists(p):
+                    raise FileNotFoundError(f"Original model file not found: {p}")
+                return p
         else:
-            opponent_model = Bidder('opponent', path_provider.get_path(os.path.join(base_path, conf['bidding']['bidder'])),alert_supported=alert_supported)
+            auto_selected_path = find_best_temp_drive(
+                temp_subdir_name="BEN_model_temp_storage"
+            )
+            path_provider = IsolatedModelPathProvider(base_temp_storage_path=auto_selected_path)
+            _resolve_path = path_provider.get_path
+
+        bidder_path = os.path.abspath(os.path.join(base_path, conf['bidding']['bidder']))
+        opp_cfg = conf.get('bidding', 'opponent', fallback=None) if conf.has_section('bidding') else None
+        opponent_path = os.path.abspath(os.path.join(base_path, opp_cfg)) if opp_cfg not in ('none', None) else bidder_path
+
+        bidder_model = Bidder('bidder', _resolve_path(bidder_path), alert_supported=alert_supported)
+        if opponent_path == bidder_path:
+            # Stateless read-only inference wrapper: share the exact same model
+            # instead of loading a second full copy (e.g. 18.4 MB GIB-BBO-8742).
+            opponent_model = bidder_model
+        else:
+            opponent_model = Bidder('opponent', _resolve_path(opponent_path), alert_supported=alert_supported)
         if verbose:
             print(f"Loaded bidding models")
-        contract_model=Contract(path_provider.get_path(os.path.join(base_path, conf['contract']['contract'])))
-        trick_model=Trick(path_provider.get_path(os.path.join(base_path, conf['contract']['trick'])))
-        binfo_model=BidInfo(path_provider.get_path(os.path.join(base_path, conf['bidding']['info'])))
+
+        # Lazy-load models that are unused under the active configuration
+        # (e.g. contract/trick/sd models when use_bba=True, double_dummy=True,
+        # estimator=none). Accessing the property loads them on demand so
+        # endpoints like /contract or non-BBA configs remain 100% functional.
+        contract_path = os.path.join(base_path, conf['contract']['contract'])
+        trick_path = os.path.join(base_path, conf['contract']['trick'])
+        if use_bba:
+            contract_model = lambda p=contract_path: Contract(_resolve_path(p))
+            trick_model = lambda p=trick_path: Trick(_resolve_path(p))
+        else:
+            contract_model = Contract(_resolve_path(contract_path))
+            trick_model = Trick(_resolve_path(trick_path))
+
+        binfo_model = BidInfo(_resolve_path(os.path.join(base_path, conf['bidding']['info'])))
         if verbose:
             print(f"Loaded contract and bidding info models")
 
-        lead_suit_model=Leader(path_provider.get_path(os.path.join(base_path, conf['lead']['lead_suit'])))
-        lead_nt_model=Leader(path_provider.get_path(os.path.join(base_path, conf['lead']['lead_nt'])))
+        lead_suit_model = Leader(_resolve_path(os.path.join(base_path, conf['lead']['lead_suit'])))
+        lead_nt_model = Leader(_resolve_path(os.path.join(base_path, conf['lead']['lead_nt'])))
         if verbose:
             print(f"Loaded lead models")
-        sd_model=LeadSingleDummy(path_provider.get_path(os.path.join(base_path, conf['eval']['single_dummy_estimator'])))
-        sd_model_no_lead=LeadSingleDummy(path_provider.get_path(os.path.join(base_path, conf['eval']['double_dummy_estimator'])))
+
+        sd_path = os.path.join(base_path, conf['eval']['single_dummy_estimator'])
+        sd_no_lead_path = os.path.join(base_path, conf['eval']['double_dummy_estimator'])
+        need_sd = (not double_dummy) or (not use_bba and not double_dummy_calculator and estimator in ('sde', 'both'))
+        need_sd_no_lead = (not use_bba and not double_dummy_calculator and estimator in ('dde', 'both'))
+        if need_sd:
+            sd_model = LeadSingleDummy(_resolve_path(sd_path))
+        else:
+            sd_model = lambda p=sd_path: LeadSingleDummy(_resolve_path(p))
+        if need_sd_no_lead:
+            sd_model_no_lead = LeadSingleDummy(_resolve_path(sd_no_lead_path))
+        else:
+            sd_model_no_lead = lambda p=sd_no_lead_path: LeadSingleDummy(_resolve_path(p))
         if verbose:
             print(f"Loaded single dummy models")
 
-        player_models=[
-            BatchPlayer(name, path_provider.get_path(os.path.join(base_path, conf['cardplay'][name]))) for name in player_names
+        player_models = [
+            BatchPlayer(name, _resolve_path(os.path.join(base_path, conf['cardplay'][name]))) for name in player_names
         ]
 
         if verbose:

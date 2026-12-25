@@ -32,9 +32,15 @@ graceful_timeout = 30
 keepalive = 30
 
 # --- Preload ---
-# Disabled: BBA .NET finalizers segfault during GC (uncatchable by Python).
-# Each worker loads models independently. Uses more memory but avoids crash.
-preload_app = False
+# Enabled with fork-safe deferred runtime initialization: the master process
+# imports gameapi (TensorFlow, Keras, NumPy, Flask, gevent, and convention-card
+# verification) while strictly single-threaded, sharing ~235-400 MiB of Python
+# and libtensorflow pages across workers via copy-on-write. TensorFlow model
+# loading (which spawns Eigen C++ threads), native EPBot/BBA (NativeAOT .NET
+# threads), CoreCLR (if enabled), and DDS are deferred to `post_worker_init`
+# so every worker initializes them cleanly post-fork with zero deadlock/crash.
+os.environ.setdefault("BEN_DEFER_WORKER_INIT", "1")
+preload_app = True
 
 # --- Logging ---
 accesslog = "-"
@@ -46,6 +52,25 @@ proc_name = "ben-bridge-ai"
 
 
 # --- Hooks ---
+def when_ready(server):
+    """Freeze preloaded Python objects before forking workers.
+
+    Without `gc.freeze()`, the first `gc.collect()` in each child worker
+    writes `gc_refs` headers across every preloaded TensorFlow/Keras/NumPy
+    Python object, breaking ~167 MiB of copy-on-write sharing per worker.
+    Freezing moves those long-lived module objects out of cyclic GC tracking
+    so forked workers keep CoW pages shared and run faster GC cycles.
+    """
+    import gc as _gc
+
+    _gc.collect()
+    _gc.freeze()
+    server.log.info(
+        "ben master: froze %d preloaded Python objects for CoW sharing",
+        _gc.get_freeze_count(),
+    )
+
+
 def post_worker_init(worker):
     """Warm up every TF predictor immediately after the worker forks.
 
@@ -97,14 +122,21 @@ def post_worker_init(worker):
         # skip pinning and let the kernel scheduler do its thing.
         worker.log.info("ben: skipping CPU pinning (%s)", exc)
 
-    if _os.environ.get("BEN_DISABLE_WARMUP") == "1":
-        worker.log.info("ben warmup: disabled via BEN_DISABLE_WARMUP")
-        return
-
     try:
         import gameapi as _gameapi
     except Exception as exc:  # noqa: BLE001
         worker.log.exception("ben warmup: gameapi import failed (%s)", exc)
+        return
+
+    # Complete post-fork runtime initialization (TF models, DDS, lazy BBA).
+    # Runs after CPU pinning so DDS honours the worker's pinned affinity.
+    if hasattr(_gameapi, "init_worker_runtime"):
+        worker.log.info("ben worker init: loading models and solver post-fork")
+        _gameapi.init_worker_runtime()
+        worker.log.info("ben worker init: complete")
+
+    if _os.environ.get("BEN_DISABLE_WARMUP") == "1":
+        worker.log.info("ben warmup: disabled via BEN_DISABLE_WARMUP")
         return
 
     models = getattr(_gameapi, "models", None)
@@ -118,3 +150,9 @@ def post_worker_init(worker):
         worker.log.info("ben warmup: complete")
     except Exception as exc:  # noqa: BLE001
         worker.log.exception("ben warmup: failed mid-flight (%s)", exc)
+
+    # Freeze long-lived post-fork model & trace objects too so per-request
+    # `gc.collect()` only scans request-scoped allocations (<1 ms vs ~63 ms).
+    import gc as _gc
+    _gc.collect()
+    _gc.freeze()

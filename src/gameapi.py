@@ -646,124 +646,171 @@ except KeyError:
         # Default to version 1. of Tensorflow
         from nn.models_tf2 import Models
 
-models = Models.from_conf(configuration, config_path.replace(os.path.sep + "src",""), verbose)
-    
 print("Config:", configfile)
 if opponentfile != "":
-    # Override with information from opponent file
+    # Override with information from opponent file before loading models once.
     print("Opponent:", opponentfile)
     configuration.read(opponentfile)
     opponents = Opponents.from_conf(configuration, config_path.replace(os.path.sep + "src",""))
     sys.stderr.write(f"Expecting opponent: {opponents.name}\n")
 
-models = Models.from_conf(configuration, config_path.replace(os.path.sep + "src",""))
-
 # Enable model timing for performance analysis
 ModelTimer.enabled = True
 
-if verbose:
-    print("Loading sampler")
-sampler = Sample.from_conf(configuration, verbose)
-
-# PIMC/ACE use .NET assemblies via pythonnet — works on macOS/Linux with CoreCLR
-# Only disable if pythonnet/clr is not available at all
-try:
-    import clr
-    print("pythonnet available — PIMC/ACE enabled")
-except ImportError:
-    print("pythonnet not available — disabling PIMC")
-    models.pimc_use_declaring = False
-    models.pimc_use_defending = False
-
-if models.use_bba:
-    print("Using BBA for bidding")
-else:
-    print("Model:   ", os.path.basename(models.bidder_model.model_path))
-    print("Opponent:", os.path.basename(models.opponent_model.model_path))
-
-if matchpoint is not None:
-    models.matchpoint = matchpoint
-
-if models.matchpoint:
-    print("Matchpoint mode on")
-else:
-    print("Playing IMPS mode")
-
-if models.use_bba or models.use_bba_to_count_aces or models.consult_bba or models.use_bba_rollout:
-    from bba.BBA import BBABotBid
-    try:
-        bot = BBABotBid(None, None, None, None, None, None, None, None)
-        print(f"BBA enabled. Version {bot.version()}")
-    except Exception as e:
-        print(f"BBA init failed ({e}), disabling BBA — falling back to neural network bidding")
-        models.use_bba = False
-        models.use_bba_to_count_aces = False
-        models.consult_bba = False
-        models.use_bba_rollout = False
-
-# The convention cards this server offers are checked here, once, so a card
-# missing from the image or corrupted in it is a boot failure naming the file
-# rather than a 500 the first time somebody plays that system. `BBA.load_ccs`
-# raises now rather than exiting, which is what makes a boot-time check the
-# right place for this: without it the first failure would be a request.
-if models.use_bba:
+# The convention cards this server offers are checked here, once, in the master
+# process (before fork when preload_app = True), so a missing or malformed card
+# is an immediate boot failure rather than a 500 at play time. Pure-Python file
+# parsing — loads no native libs and spawns no threads.
+if configuration.getboolean('models', 'use_bba', fallback=False):
     from bba import cc_registry
     cc_registry.verify_all()
     print(f"Convention cards: {', '.join(cc_registry.keys())}")
 
-if models.use_suitc:
-    try:
-        from suitc.SuitC import SuitCLib
-        suitc = SuitCLib(verbose)
-        print(f"SuitC enabled. Version {suitc.version()}")
-    except Exception as e:
-        print(f"SuitC init failed: {e}")
-        models.use_suitc = False
+models = None
+sampler = None
+dds = None
+_runtime_initialized_pid = None
 
-if models.pimc_use_declaring or models.pimc_use_defending:
-    try:
-        from pimc.PIMC import BGADLL
-        from pimc.PIMCDef import BGADefDLL
-        if BGADLL.get_dll() is not None:
-            pimc = BGADLL(None, None, None, None, None, None, None)
-            pimcdef = BGADefDLL(None, None, None, None, None, None, None, None)
-            print(f"PIMC enabled. Version {pimc.version()} DDS: {pimc.dds_backend()}")
-            print(f"PIMCDef enabled. Version {pimcdef.version()}")
-        else:
-            print("PIMC/PIMCDef disabled (BGADLL not available for this platform)")
+
+def init_worker_runtime():
+    """Initialize models, sampler, optional native engines, and DDS.
+
+    Called immediately at module import time for standalone runs, or from
+    gunicorn's ``post_worker_init`` hook when ``BEN_DEFER_WORKER_INIT=1``
+    (``preload_app = True``). Deferring past ``fork()`` keeps the gunicorn
+    master strictly single-threaded so TensorFlow's Eigen threadpool,
+    NativeAOT EPBot/BBA GC threads, CoreCLR (if enabled), and DDS are never
+    inherited across ``fork()``.
+    """
+    global models, sampler, dds, _runtime_initialized_pid
+
+    pid = os.getpid()
+    if _runtime_initialized_pid == pid and models is not None:
+        return
+
+    models = Models.from_conf(configuration, config_path.replace(os.path.sep + "src",""), verbose)
+
+    if verbose:
+        print("Loading sampler")
+    sampler = Sample.from_conf(configuration, verbose)
+
+    # PIMC/ACE use .NET assemblies via pythonnet/CoreCLR. Only import `clr`
+    # when PIMC or ACE is actually enabled — importing `clr` unconditionally
+    # boots the full .NET CoreCLR runtime (~45-120 MiB + 9 threads per worker)
+    # even though BBA uses NativeAOT libEPBot via ctypes.
+    need_clr = (
+        models.pimc_use_declaring
+        or models.pimc_use_defending
+        or getattr(models, 'ace_use_declaring', False)
+        or getattr(models, 'ace_use_defending', False)
+    )
+    if need_clr:
+        try:
+            import clr
+            print("pythonnet available — PIMC/ACE enabled")
+        except ImportError:
+            print("pythonnet not available — disabling PIMC")
             models.pimc_use_declaring = False
             models.pimc_use_defending = False
-    except Exception as e:
-        print(f"PIMC/PIMCDef init failed: {e}")
-        models.pimc_use_declaring = False
-        models.pimc_use_defending = False
 
-if getattr(models, 'ace_use_declaring', False) or getattr(models, 'ace_use_defending', False):
-    try:
-        from ace.ACE import ACEDLL
-        ace = ACEDLL(None, None, None, None, None, None, None)
-        from ace.ACEDef import ACEDefDLL
-        acedef = ACEDefDLL(None, None, None, None, None, None, None, None)
-        print(f"ACE enabled. Version {ace.version()}")
-        print(f"ACEDef enabled. Version {acedef.version()}")
-    except (Exception, SystemExit) as e:
-        print(f"ACE init failed: {e} — disabling ACE, falling back to PIMC/NN")
-        models.ace_use_declaring = False
-        models.ace_use_defending = False
+    if models.use_bba:
+        print("Using BBA for bidding")
+    else:
+        print("Model:   ", os.path.basename(models.bidder_model.model_path))
+        print("Opponent:", os.path.basename(models.opponent_model.model_path))
 
-from ddsolver.ddssolver import DDSSolver
-dds_max_threads = configuration.getint('dds', 'dds_max_threads', fallback=0)
-dds = DDSSolver(max_threads=dds_max_threads)
-print(f"DDSSolver enabled. Version {dds.version()} Max threads {dds_max_threads}")
+    if matchpoint is not None:
+        models.matchpoint = matchpoint
+
+    if models.matchpoint:
+        print("Matchpoint mode on")
+    else:
+        print("Playing IMPS mode")
+
+    if models.use_bba or models.use_bba_to_count_aces or models.consult_bba or models.use_bba_rollout:
+        from bba.BBA import BBABotBid
+        try:
+            bot = BBABotBid(None, None, None, None, None, None, None, None)
+            print(f"BBA enabled. Version {bot.version()}")
+        except Exception as e:
+            print(f"BBA init failed ({e}), disabling BBA — falling back to neural network bidding")
+            models.use_bba = False
+            models.use_bba_to_count_aces = False
+            models.consult_bba = False
+            models.use_bba_rollout = False
+
+    if models.use_suitc:
+        try:
+            from suitc.SuitC import SuitCLib
+            suitc = SuitCLib(verbose)
+            print(f"SuitC enabled. Version {suitc.version()}")
+        except Exception as e:
+            print(f"SuitC init failed: {e}")
+            models.use_suitc = False
+
+    if models.pimc_use_declaring or models.pimc_use_defending:
+        try:
+            from pimc.PIMC import BGADLL
+            from pimc.PIMCDef import BGADefDLL
+            if BGADLL.get_dll() is not None:
+                pimc = BGADLL(None, None, None, None, None, None, None)
+                pimcdef = BGADefDLL(None, None, None, None, None, None, None, None)
+                print(f"PIMC enabled. Version {pimc.version()} DDS: {pimc.dds_backend()}")
+                print(f"PIMCDef enabled. Version {pimcdef.version()}")
+            else:
+                print("PIMC/PIMCDef disabled (BGADLL not available for this platform)")
+                models.pimc_use_declaring = False
+                models.pimc_use_defending = False
+        except Exception as e:
+            print(f"PIMC/PIMCDef init failed: {e}")
+            models.pimc_use_declaring = False
+            models.pimc_use_defending = False
+
+    if getattr(models, 'ace_use_declaring', False) or getattr(models, 'ace_use_defending', False):
+        try:
+            from ace.ACE import ACEDLL
+            ace = ACEDLL(None, None, None, None, None, None, None)
+            from ace.ACEDef import ACEDefDLL
+            acedef = ACEDefDLL(None, None, None, None, None, None, None, None)
+            print(f"ACE enabled. Version {ace.version()}")
+            print(f"ACEDef enabled. Version {acedef.version()}")
+        except (Exception, SystemExit) as e:
+            print(f"ACE init failed: {e} — disabling ACE, falling back to PIMC/NN")
+            models.ace_use_declaring = False
+            models.ace_use_defending = False
+
+    from ddsolver.ddssolver import DDSSolver
+    env_dds_threads = os.environ.get("BEN_DDS_MAX_THREADS")
+    if env_dds_threads is not None and env_dds_threads != "":
+        dds_max_threads = int(env_dds_threads)
+    else:
+        dds_max_threads = configuration.getint('dds', 'dds_max_threads', fallback=0)
+    # When auto-sizing (0) on a CPU-pinned worker (Linux sched_setaffinity),
+    # cap DDS threads to the worker's CPU affinity count so a 1-core worker
+    # does not allocate N-core transposition tables (~300-450 MiB/worker).
+    if dds_max_threads == 0 and hasattr(os, "sched_getaffinity"):
+        try:
+            affinity_cpus = len(os.sched_getaffinity(0))
+            if affinity_cpus > 0:
+                dds_max_threads = affinity_cpus
+        except OSError:
+            pass
+    dds = DDSSolver(max_threads=dds_max_threads)
+    print(f"DDSSolver enabled. Version {dds.version()} Max threads {dds_max_threads}")
+
+    print(f"Setting seed = {seed}")
+    np.random.seed(seed)
+    tf.random.set_seed(seed)
+    _runtime_initialized_pid = pid
+
+
+if os.environ.get("BEN_DEFER_WORKER_INIT") != "1":
+    init_worker_runtime()
 
 log_file_path = os.path.join(config_path, 'logs')
 if not os.path.exists(log_file_path):
     os.makedirs(log_file_path)
     print(f"Directory '{log_file_path}' created.")
-
-print(f"Setting seed = {seed}")
-np.random.seed(seed)
-tf.random.set_seed(seed)
 
 host = args.host
 print(f'http://{host}:{port}/')
@@ -962,6 +1009,8 @@ def log_memory_usage():
 
 @app.before_request
 def log_request_and_memory_info():
+    if models is None:
+        init_worker_runtime()
     log_request_info()  # Call the request logging function
     #log_memory_usage()  # Call the memory usage logging function
 
