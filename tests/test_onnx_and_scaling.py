@@ -91,9 +91,10 @@ models = Models.from_conf(cfg, {str(REPO_ROOT)!r}, verbose=False)
 assert "tensorflow" not in sys.modules, "tensorflow was imported in ONNX v2 mode"
 assert "keras" not in sys.modules, "keras was imported in ONNX v2 mode"
 assert models.opponent_model is models.bidder_model, "opponent should share bidder session"
-assert models.low_quality_nn_factor == 10.0
-assert models.drop_contradicting_late_layouts is False
-assert models.lose_trick_early_from_trick == 0
+assert models.play_reward_threshold_NN_factor_IMP == 0.5
+assert models.low_quality_nn_factor == 0.0
+assert models.drop_contradicting_late_layouts is True
+assert models.lose_trick_early_from_trick == 9
 assert models.suitc_fix_dummy_swap is False
 print("OK")
 """
