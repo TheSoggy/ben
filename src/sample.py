@@ -9,7 +9,7 @@ import binary
 
 from bidding import bidding
 import deck52
-from util import get_all_hidden_cards32, get_all_hidden_cards, convert_to_probability_with_weight
+from util import get_all_hidden_cards32, get_all_hidden_cards, convert_to_probability_with_weight, sample_keys
 from configparser import ConfigParser
 from util import hand_to_str
 from collections import defaultdict, OrderedDict
@@ -80,7 +80,8 @@ class Sample:
     def __init__(self, lead_accept_threshold, lead_accept_threshold_suit, lead_accept_threshold_honors, lead_accept_threshold_partner_trust, bidding_threshold_sampling, play_accept_threshold_opponents, play_accept_threshold_declarer, play_accept_threshold_partner, min_play_accept_threshold_samples, bid_accept_play_threshold, 
                  bid_accept_threshold_bidding, bid_extend_play_threshold, sample_hands_auction, min_sample_hands_auction, sample_boards_for_auction, sample_boards_for_auction_step, warn_to_few_samples, increase_for_bid_count, sample_boards_for_auction_opening_lead, 
                  sample_hands_opening_lead, sample_hands_play, min_sample_hands_play, min_sample_hands_play_bad, sample_boards_for_play, max_unknown_cards_for_sampling, use_biddinginfo, check_remaining_cards, check_discard, use_distance, no_samples_when_no_search, exclude_samples, no_biddingqualitycheck_after_bid_count, 
-                 hcp_reduction_factor, shp_reduction_factor, sample_previous_round_if_needed, verbose):
+                 hcp_reduction_factor, shp_reduction_factor, sample_previous_round_if_needed, verbose, max_sampling_seconds=0):
+        self.max_sampling_seconds = max_sampling_seconds
         self.lead_accept_threshold = lead_accept_threshold
         self.lead_accept_threshold_suit = lead_accept_threshold_suit
         self.lead_accept_threshold_honors = lead_accept_threshold_honors
@@ -199,11 +200,12 @@ class Sample:
         no_biddingquality_after_bid_count = conf.getint('bidding', 'no_biddingquality_after_bid_count', fallback=12)
         hcp_reduction_factor = conf.getfloat('sampling', 'hcp_reduction_factor', fallback=0.9)
         shp_reduction_factor = conf.getfloat('sampling', 'shp_reduction_factor', fallback=0.5)
+        max_sampling_seconds = conf.getfloat('sampling', 'max_sampling_seconds', fallback=0)
         sample_previous_round_if_needed = conf.getboolean('sampling', 'sample_previous_round_if_needed', fallback=False)        
         return cls(lead_accept_threshold, lead_accept_threshold_suit, lead_accept_threshold_honors, lead_accept_threshold_partner_trust, bidding_threshold_sampling, play_accept_threshold_opponents, play_accept_threshold_declarer, play_accept_threshold_partner, min_play_accept_threshold_samples, 
                    bid_accept_play_threshold, bid_accept_threshold_bidding, bid_extend_play_threshold, sample_hands_auction, min_sample_hands_auction, sample_boards_for_auction, sample_boards_for_auction_step, warn_to_few_samples, increase_for_bid_count, 
                    sample_boards_for_auction_opening_lead, sample_hands_opening_lead, sample_hands_play, min_sample_hands_play, min_sample_hands_play_bad, sample_boards_for_play, max_unknown_cards_for_sampling, use_biddinginfo, check_remaining_cards, check_discard, use_distance, no_samples_when_no_search, 
-                   exclude_samples, no_biddingquality_after_bid_count, hcp_reduction_factor, shp_reduction_factor, sample_previous_round_if_needed, verbose)
+                   exclude_samples, no_biddingquality_after_bid_count, hcp_reduction_factor, shp_reduction_factor, sample_previous_round_if_needed, verbose, max_sampling_seconds)
 
     @property
     def sample_hands_auction(self):
@@ -213,7 +215,15 @@ class Sample:
     def min_sample_hands_auction(self):
         return self._min_sample_hands_auction
 
-    def generate_samples_iterative(self, auction_so_far, turn_to_bid, max_samples, needed_samples, rng, hand_str, vuln, models, accepted_samples, aceking):
+    def generate_samples_iterative(self, auction_so_far, turn_to_bid, max_samples, needed_samples, rng, hand_str, vuln, models, accepted_samples, aceking, deadline=None):
+        # max_sampling_seconds is for the whole call, retries included. Each attempt may use half of the time that is
+        # left, so the retries on a simplified auction (doubles skipped, last round dropped) always get their turn.
+        if deadline is None and self.max_sampling_seconds > 0:
+            deadline = time.monotonic() + self.max_sampling_seconds
+        attempt_deadline = None
+        if deadline is not None:
+            now = time.monotonic()
+            attempt_deadline = now + max(0, deadline - now) / 2
         # The longer the aution the more hands we might need to sample
         sample_boards_for_auction = max_samples
         
@@ -242,13 +252,17 @@ class Sample:
             accepted_samples.append(new_samples)
             sorted_scores.append(new_sorted_scores)
             samplings += step
+            timed_out = attempt_deadline is not None and time.monotonic() >= attempt_deadline
+            # Out of time: stop if we have the minimum or already extended, else one last step that extends
+            if timed_out and (extend_samples or current_count >= self._min_sample_hands_auction):
+                break
             # Compare with the bound scaled for the bid count, not max_samples, so long auctions
             # do not start extending before the end of the loop is near
-            extend_samples = (samplings + 3*step >= sample_boards_for_auction)
+            extend_samples = timed_out or (samplings + 3*step >= sample_boards_for_auction)
             # In the first iterations we did not find enough samples
             # so this time we are going to extend below threshold, and create a large sample
             # Another option could be to save doubted samples from earlier iterations
-            if current_count < needed_samples and extend_samples:
+            if current_count < needed_samples and extend_samples and not timed_out:
                 step = self.sample_boards_for_auction_step * 3
 
         if current_count == 0:
@@ -264,7 +278,8 @@ class Sample:
 
         if quality < self.bid_accept_threshold_bidding and binary.get_number_of_bids(auction_so_far) >= 8:
             sys.stderr.write(f"{Fore.YELLOW}Quality {quality:.2f} to low for auction {auction_so_far} - Samplings: {samplings} max {sample_boards_for_auction}{Fore.RESET}\n") 
-        if self.sample_previous_round_if_needed and quality < self.bid_accept_threshold_bidding and binary.get_number_of_bids(auction_so_far) >= 8:
+        time_left = deadline is None or time.monotonic() < deadline
+        if self.sample_previous_round_if_needed and time_left and quality < self.bid_accept_threshold_bidding and binary.get_number_of_bids(auction_so_far) >= 8:
             # Was there a X or XX we can replace with P, then just try again
             auction_updated = False
             auction_so_far_copy = auction_so_far.copy()
@@ -288,12 +303,14 @@ class Sample:
                         needed_samples = needed_samples / 4
                         # Consider transferring found samples, but we also need score and quality then
                         accepted_samples = []
-                        accepted_samples, sorted_scores, p_hcp, p_shp, quality2, samplings = self.generate_samples_iterative(auction_so_far_copy, turn_to_bid, max_samples, needed_samples, rng, hand_str, vuln, models, accepted_samples, aceking)
+                        accepted_samples, sorted_scores, p_hcp, p_shp, quality2, samplings = self.generate_samples_iterative(auction_so_far_copy, turn_to_bid, max_samples, needed_samples, rng, hand_str, vuln, models, accepted_samples, aceking, deadline)
                         
                     else:
                         sys.stderr.write(f"{Fore.YELLOW}Could not update auction {auction_so_far}{Fore.RESET}\n")
 
-        if self.sample_previous_round_if_needed and len(accepted_samples) < self._min_sample_hands_auction and binary.get_number_of_bids(auction_so_far) >= 12:
+        # Out of time we only go on if there is nothing at all to bid on
+        time_left = deadline is None or time.monotonic() < deadline
+        if self.sample_previous_round_if_needed and (time_left or len(accepted_samples) == 0) and len(accepted_samples) < self._min_sample_hands_auction and binary.get_number_of_bids(auction_so_far) >= 12:
             if self.verbose:
                 sys.stderr.write(f"{Fore.YELLOW}Skipping last bidding round{Fore.RESET}\n")
             auction_so_far_copy = auction_so_far.copy()
@@ -301,7 +318,7 @@ class Sample:
             needed_samples = needed_samples / 4
             # Consider transferring found samples, but we also need score and quality then
             accepted_samples = []
-            accepted_samples, sorted_scores, p_hcp, p_shp, quality2, samplings = self.generate_samples_iterative(auction_so_far_copy, turn_to_bid, max_samples, needed_samples, rng, hand_str, vuln, models, accepted_samples, aceking)
+            accepted_samples, sorted_scores, p_hcp, p_shp, quality2, samplings = self.generate_samples_iterative(auction_so_far_copy, turn_to_bid, max_samples, needed_samples, rng, hand_str, vuln, models, accepted_samples, aceking, deadline)
 
         return accepted_samples, sorted_scores, p_hcp, p_shp, quality, samplings
 
@@ -1211,6 +1228,7 @@ class Sample:
         b = np.zeros((n_miss, 15), dtype=np.float16)
         n_steps = binary.calculate_step_bidding_info(auction)
         binfo_model = models.binfo_model
+        opp_binfo = getattr(models, 'opponent_binfo_model', None)
 
         if models.n_cards_play != models.n_cards_bidding:
             handbidding = binary.convert_hands(miss_hands, models.n_cards_play, models.n_cards_bidding)
@@ -1231,6 +1249,7 @@ class Sample:
             models.n_cards_bidding,
             n_steps,
             id(binfo_model),
+            id(opp_binfo) if opp_binfo is not None else 0,
         )
 
         with self._cache_lock:
@@ -1254,7 +1273,7 @@ class Sample:
 
         if b_miss_rows:
             A = binary.get_auction_binary_sampling(n_steps, auction, lead_index, handbidding[b_miss_rows], vuln, models, models.n_cards_bidding)
-            p_hcp, p_shp = binfo_model.pred_fun(A)
+            p_hcp, p_shp = binary._predict_binfo_merged(A, models)
             b_computed = np.empty((len(b_miss_rows), 15), dtype=np.float16)
             b_computed[:, :3] = p_hcp.reshape((-1, n_steps, 3))[:, -1, :].reshape((-1, 3))
             b_computed[:, 3:] = p_shp.reshape((-1, n_steps, 12))[:, -1, :].reshape((-1, 12))
@@ -1503,36 +1522,14 @@ class Sample:
             states[hidden_2_i][:, :t1, :32] = hidden_hand2[:, None, :].astype(np.int8) + h2_delta[None, :, :]
 
             # Build counts dict compatible with util.convert_to_probability_with_weight
-            counts = defaultdict(int)
-            s0_0 = states[0][:, 0, :32]
-            s1_0 = states[1][:, 0, :32]
-            s2_0 = states[2][:, 0, :32]
-            s3_0 = states[3][:, 0, :32]
-            fixed_b = {}
-            for seat_p in (0, 1, 2, 3):
-                if seat_p != hidden_1_i and seat_p != hidden_2_i:
-                    fixed_b[seat_p] = states[seat_p][0, 0, :32].tobytes()
-            for i in range(n_uniq):
-                sample_key = (
-                    fixed_b[0] if 0 in fixed_b else s0_0[i].tobytes(),
-                    fixed_b[1] if 1 in fixed_b else s1_0[i].tobytes(),
-                    fixed_b[2] if 2 in fixed_b else s2_0[i].tobytes(),
-                    fixed_b[3] if 3 in fixed_b else s3_0[i].tobytes(),
-                )
-                counts[sample_key] = unique_counts[i]
+            counts = defaultdict(int, zip(sample_keys(states), unique_counts))
         else:
             # In cheat mode all cards are known
             known_nesw = player_to_nesw_i(player_i, contract)
             states = [np.zeros((1, 13, 298),dtype=np.int8) for _ in range(4)]
             for k in range(4):
                 states[k][0, :13, :32] = card_players[k].x_play[0, :13, :32]
-            counts = defaultdict(int)
-            counts[(
-                states[0][0, 0, :32].tobytes(),
-                states[1][0, 0, :32].tobytes(),
-                states[2][0, 0, :32].tobytes(),
-                states[3][0, 0, :32].tobytes(),
-            )] = 1
+            counts = defaultdict(int, {sample_keys(states)[0]: 1})
 
         if self.verbose:
             print(f"Unique states {states[0].shape[0]}")

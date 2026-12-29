@@ -13,6 +13,17 @@ init()
 
 RANKS = 'AKQJT98765432'
 
+def cards_equivalent(rank_a, rank_b, opponents_in_suit):
+    """Two cards in the same suit play identically when no opponent card ranks
+    between them (they are 'touching' in our combined holding), so choosing one
+    over the other makes no difference. opponents_in_suit is a string of the
+    ranks still held by the opponents in that suit."""
+    if rank_a == rank_b:
+        return True
+    a, b = RANKS.index(rank_a), RANKS.index(rank_b)
+    lo, hi = (a, b) if a < b else (b, a)
+    return not any(c in opponents_in_suit for c in RANKS[lo + 1:hi])
+
 def find_nth_occurrence(arr, target, nth):
     counter = 0
     idx = 0
@@ -194,20 +205,13 @@ def select_right_card_for_play(candidate_cards, rng, contract, models, hand_str,
 
                     entries = count_entries(hand_str, interesting_suit, played_cards, contract[1])
 
-                    if getattr(models, 'suitc_fix_dummy_swap', False):
-                        # Upstream fix: acting hand (hand_str -> suits_south) is always leader
-                        suitc_north = suits_south
-                        suitc_south = suits_north
-                    else:
-                        # SuitC convention: North = leader. Swap hands if declarer is on lead.
-                        if player_i == 3:
-                            # Declarer leads: declarer = North (leader), dummy = South
-                            suitc_north = suits_south
-                            suitc_south = suits_north
-                        else:
-                            # Dummy leads: dummy = North (leader), declarer = South
-                            suitc_north = suits_north
-                            suitc_south = suits_south
+                    # SuitC convention: North = leader, South = partner.
+                    # The acting hand (hand_str -> suits_south) is always the hand on
+                    # lead here (play_status == "Lead"), regardless of whether declarer
+                    # (player_i == 3) or dummy (player_i == 1) is leading. Its partner is
+                    # the other hand of the declaring side (public_hand_str -> suits_north).
+                    suitc_north = suits_south   # leader = acting hand (hand_str)
+                    suitc_south = suits_north   # partner = public_hand_str
 
                     # We need to find if playing safe should be needed. Currently we select the card with the highest expected score
                     try:
@@ -260,7 +264,9 @@ def select_right_card_for_play(candidate_cards, rng, contract, models, hand_str,
                     # Only play the card from SuitC if it was a candidate
                     for candidate_card in candidate_cards:
                         if claim_cards != [] and candidate_card.card.code() not in claim_cards:
-                            print(f"Claim card not in candidate cards {claim_cards} {candidate_card.card.code()}")
+                            if verbose:
+                                print(f"[SuitC] Skipping {candidate_card.card.symbol()}: not in DD-optimal set "
+                                      f"{[Card.from_code(c).symbol() for c in claim_cards]}")
                             continue
                         for suitc_card in suitc_cards:
                             if candidate_card.card.symbol() == f"{suit_str}{suitc_card}":
@@ -306,7 +312,13 @@ def select_right_card_for_play(candidate_cards, rng, contract, models, hand_str,
                                         if candidate_card.p_make_contract >= candidate_cards[0].p_make_contract - 0.1:
                                             if candidate_card.expected_tricks_sd and candidate_card.expected_tricks_sd >= candidate_cards[0].expected_tricks_sd - 0.2:
                                                 return candidate_card.card, "SuitC-SD"
-                    print(f"SuitC card not an acceptable card: {suit_str}{suitc_card}")
+                    chosen_rank = candidate_cards[0].card.symbol()[1]
+                    equivalent = any(cards_equivalent(suitc_card, chosen_rank, suits_westeast) for suitc_card in suitc_cards)
+                    if not equivalent and verbose:
+                        print(f"[SuitC] Suggestion {suit_str}{suitc_cards} not played: DD-optimal card is "
+                              f"{suit_str}{chosen_rank} and they are not equivalent (opponents hold a card between them).")
+                        print(f"[SuitC] Candidate cards: {[candidate_card.card.symbol() for candidate_card in candidate_cards]}")
+                        print(f"[SuitC] Holdings N/S/opp: {suits_north} {suits_south} {suits_westeast}")
                 return candidate_cards[0].card, who
 
     if original_count == current_count:
@@ -372,6 +384,48 @@ def select_lowest_card_dynamic(candidates):
     # Return the lowest card
     return matching_cards[0] if matching_cards else None
 
+def lead_pip_24(hand52, opening_suit, suit_length):
+    # 2nd/4th: top of touching honours, 2nd highest from a weak suit, 4th best from an honour
+    hcp_in_suit = binary.get_hcp_suit(hand52.reshape((4, 13))[opening_suit])
+    # lead highest if Tx
+    if suit_length == 2 and hand52.reshape((4, 13))[opening_suit][4] == 1 and hcp_in_suit == 0:
+        # Leading T from Tx
+        card_index = 4
+    else:
+        if suit_length < 4:
+            if hcp_in_suit == 0 and hand52.reshape((4, 13))[opening_suit][4]:
+                # Leading T from Tx
+                card_index = find_nth_occurrence(hand52.reshape((4, 13))[opening_suit], 1, 2)
+            else:
+                if suit_length == 2:    
+                    # lead hihest from Hx
+                    card_index = find_nth_occurrence(hand52.reshape((4, 13))[opening_suit], 1, 1)
+                else:
+                    indices = np.where(hand52.reshape((4, 13))[opening_suit])[0]
+
+                    # Check if the first two ones are consecutive
+                    if len(indices) >= 2 and indices[1] - indices[0] == 1:
+                        #lead highest
+                        card_index = find_nth_occurrence(hand52.reshape((4, 13))[opening_suit], 1, 1)
+                    else:
+                        card_index = find_nth_occurrence(hand52.reshape((4, 13))[opening_suit], 1, 2)
+
+        else:
+            if hcp_in_suit == 0:
+                card_index = find_nth_occurrence(hand52.reshape((4, 13))[opening_suit], 1, 2)
+            else:
+                # Leading 4th highest
+                card_index = find_nth_occurrence(hand52.reshape((4, 13))[opening_suit], 1, 4)
+    return card_index
+
+def lead_pip_135(hand52, opening_suit, suit_length):
+    # 1-3-5: top from a doubleton, 3rd best from 3-4 cards, 5th best from 5+
+    if suit_length < 3:
+        return find_nth_occurrence(hand52.reshape((4, 13))[opening_suit], 1, 1)
+    if suit_length < 5:
+        return find_nth_occurrence(hand52.reshape((4, 13))[opening_suit], 1, 3)
+    return find_nth_occurrence(hand52.reshape((4, 13))[opening_suit], 1, 5)
+
 def select_right_card(hand52, opening_lead, rng, contract, models, verbose):
     if verbose:
         print("Select the right card")
@@ -381,48 +435,24 @@ def select_right_card(hand52, opening_lead, rng, contract, models, verbose):
         if models.lead_from_pips_nt == "attitude" and suit_length > 1:
             # Need to check for honor in the suit
             hcp_in_suit = binary.get_hcp_suit(hand52.reshape((4, 13))[opening_suit])
-            if suit_length < 4 or hcp_in_suit < 2:
+            if suit_length == 2:
+                # Doubleton: the higher card (a low one would ask partner to continue)
+                card_index = find_nth_occurrence(hand52.reshape((4, 13))[opening_suit], 1, 1)
+            elif hcp_in_suit < 2:
+                # No honour (Q or better): a high card, the second highest
                 card_index = find_nth_occurrence(hand52.reshape((4, 13))[opening_suit], 1, 2)
             else:
+                # An honour (Q or better), 3 cards or more: the lowest card
                 card_index = find_nth_occurrence(hand52.reshape((4, 13))[opening_suit], 1, suit_length)
             return card_index + 13 * opening_suit
         
         if models.lead_from_pips_nt == "24" and suit_length > 1:
-            # From touching honors lead the highest
-            # From bad suit lead 2nd highest
-            hcp_in_suit = binary.get_hcp_suit(hand52.reshape((4, 13))[opening_suit])
-            # lead highest if Tx
-            if suit_length == 2 and hand52.reshape((4, 13))[opening_suit][4] == 1 and hcp_in_suit == 0:
-                # Leading T from Tx
-                card_index = 4
-            else:
-                if suit_length < 4:
-                    if hcp_in_suit == 0 and hand52.reshape((4, 13))[opening_suit][4]:
-                        # Leading T from Tx
-                        card_index = find_nth_occurrence(hand52.reshape((4, 13))[opening_suit], 1, 2)
-                    else:
-                        if suit_length == 2:    
-                            # lead hihest from Hx
-                            card_index = find_nth_occurrence(hand52.reshape((4, 13))[opening_suit], 1, 1)
-                        else:
-                            indices = np.where(hand52.reshape((4, 13))[opening_suit])[0]
+            return lead_pip_24(hand52, opening_suit, suit_length) + 13 * opening_suit
 
-                            # Check if the first two ones are consecutive
-                            if len(indices) >= 2 and indices[1] - indices[0] == 1:
-                                #lead highest
-                                card_index = find_nth_occurrence(hand52.reshape((4, 13))[opening_suit], 1, 1)
-                            else:
-                                card_index = find_nth_occurrence(hand52.reshape((4, 13))[opening_suit], 1, 2)
-
-                else:
-                    if hcp_in_suit == 0:
-                        card_index = find_nth_occurrence(hand52.reshape((4, 13))[opening_suit], 1, 2)
-                    else:
-                        # Leading 4th highest
-                        indices = np.where(hand52.reshape((4, 13))[opening_suit])[0]
-                        # Check if the first two ones are consecutive
-                        card_index = find_nth_occurrence(hand52.reshape((4, 13))[opening_suit], 1, 4)
-            return card_index + 13 * opening_suit
+        # 1-3-5 against notrump. Without this branch "135" fell through to the random-pip
+        # fallback below, so the setting had no effect in notrump.
+        if models.lead_from_pips_nt == "135":
+            return lead_pip_135(hand52, opening_suit, suit_length) + 13 * opening_suit
     else:
         if opening_suit == "SHDC".index(contract[1]):
             # when leading a trump always lead lowest from pips
@@ -430,14 +460,10 @@ def select_right_card(hand52, opening_lead, rng, contract, models, verbose):
             return card_index + 13 * opening_suit
 
         if models.lead_from_pips_suit == "135":
-            if suit_length < 3:
-                card_index = find_nth_occurrence(hand52.reshape((4, 13))[opening_suit], 1, 1)
-            else:
-                if suit_length < 5:
-                    card_index = find_nth_occurrence(hand52.reshape((4, 13))[opening_suit], 1, 3)
-                else:
-                    card_index = find_nth_occurrence(hand52.reshape((4, 13))[opening_suit], 1, 5)
-            return card_index + 13 * opening_suit
+            return lead_pip_135(hand52, opening_suit, suit_length) + 13 * opening_suit
+
+        if models.lead_from_pips_suit == "24" and suit_length > 1:
+            return lead_pip_24(hand52, opening_suit, suit_length) + 13 * opening_suit
 
     #Perhaps this is the right place to add generic rules like 2nd hand low and 3rd hand high
 

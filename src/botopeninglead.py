@@ -521,9 +521,14 @@ class BotLead:
 
         strain_i = bidding.get_strain_i(contract)
 
+        # The single dummy model takes 32-card hands (like the play models); the
+        # samples are in the bidding encoding, which is 24 cards from model version 3.
+        if self.models.n_cards_bidding != 32:
+            accepted_samples = binary.convert_hands(accepted_samples, self.models.n_cards_bidding, 32)
+
         X_sd[:,32 + strain_i] = 1
         # lefty (That is us)
-        X_sd[:,(32 + 5 + 0*32):(32 + 5 + 1*32)] = self.handbidding.reshape(32)
+        X_sd[:,(32 + 5 + 0*32):(32 + 5 + 1*32)] = binary.parse_hand_f(32)(self.hand_str).reshape(32)
         # dummy
         X_sd[:,(32 + 5 + 1*32):(32 + 5 + 2*32)] = accepted_samples[:,0,:].reshape((n_accepted, 32))
         # righty

@@ -594,6 +594,9 @@ def parse_vuln(v):
     if v is None:
         v = ''
     v_upper = v.upper().strip()
+    if v_upper not in ('', 'NONE', '-', 'NS', 'N-S', 'EW', 'E-W', 'BOTH', 'ALL'):
+        # A value we do not know must not be played as "nobody vulnerable"
+        raise ValueError(f"Unknown vul '{v}'. Use None, NS, EW or All")
     vuln_ns = v_upper in ['NS', 'N-S', 'BOTH', 'ALL']
     vuln_ew = v_upper in ['EW', 'E-W', 'BOTH', 'ALL']
     return [vuln_ns, vuln_ew]
@@ -943,6 +946,27 @@ class PrefixedTimedRotatingFileHandler(TimedRotatingFileHandler):
         self.mode = 'a'
         self.stream = self._open()
 
+def hand_problem(hand):
+    # Why the text is not a hand of 13 cards, or None. Checked before the hand reaches the
+    # bidder or the sampler: with EPBot switched off nothing else looks at it, a 12-card hand
+    # was bid as if it were whole, and on /lead the sampler never finished dealing the other
+    # three hands.
+    suits = hand.split('.')
+    if len(suits) != 4:
+        return f"{hand} should have 4 suits delimited by ."
+    count = 0
+    for suit, holding in zip("SHDC", suits):
+        for rank in holding:
+            if rank not in "AKQJT98765432":
+                return f"{suit}{rank} is not a card"
+            if holding.count(rank) > 1:
+                return f"{suit}{rank} is there twice"
+        count += len(holding)
+    if count != 13:
+        return f"{hand} has {count} cards, not 13"
+    return None
+
+
 def deal_problem(hand_str, dummy_str, cards):
     # Why the hand, dummy and played cards cannot be one deal, or None. Checked before
     # anything reaches DDS, which rejects a duplicated card with an error the caller
@@ -1186,6 +1210,9 @@ def bid():
                 hand = replace_x(hand,get_random_generator(hand), "...", [], req_models.n_cards_play)
             else:
                 hand = replace_x(hand,get_random_generator(hand), "...", [], req_models.n_cards_bidding)
+        problem = hand_problem(hand)
+        if problem:
+            return jsonify({"error": f"Not a hand: {problem}"}), 400
         seat = request.args.get("seat")
         # Vulnerability (absolute format: None, NS, EW, All/Both)
         v = request.args.get("vul")
@@ -1290,6 +1317,9 @@ def lead():
             else:
                 hand = replace_x(hand,get_random_generator(hand), "...", [], req_models.n_cards_bidding)
             print(hand)
+        problem = hand_problem(hand)
+        if problem:
+            return jsonify({"error": f"Not a hand: {problem}"}), 400
         seat = request.args.get("seat")
         # Vulnerability (absolute format: None, NS, EW, All/Both)
         v = request.args.get("vul")
@@ -1393,21 +1423,19 @@ def play():
             print(result)
             return json.dumps(result)
 
+        problem = hand_problem(dummy_str.upper())
+        if problem:
+            return jsonify({"error": f"Dummy is not a hand: {problem}"}), 400
+
+        problem = hand_problem(hand_str.upper())
+        if problem:
+            return jsonify({"error": f"Not a hand: {problem}"}), 400
+
         problem = deal_problem(hand_str, dummy_str, cards)
         if problem:
             result = {"error": f"Not a possible deal: {problem}"}
             print(result)
             return json.dumps(result), 400
-
-        if len(dummy_str) != 16:
-            result = {"message":"Dummy should have 13 cards"}
-            print(result)
-            return json.dumps(result)
-
-        if len(hand_str) != 16:
-            result = {"message":"Hand should have 13 cards"}
-            print(result)
-            return json.dumps(result)
 
         seat = request.args.get("seat")
         # Vulnerability (absolute format: None, NS, EW, All/Both)
