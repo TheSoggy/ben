@@ -357,9 +357,8 @@ def test_mp_scoring_preserves_sub_percent_precision():
 
 
 def test_gameapi_bid_offloads_botbid_and_falls_back_on_custom_cc():
-    """Simulated BotBid calls run via _run_in_threadpool; custom CCs fall back to BBA using realpath."""
+    """Simulated BotBid calls run via _run_in_threadpool and bind per-system ONNX models via cc_registry."""
     src = (REPO_ROOT / "src" / "gameapi.py").read_text(encoding="utf-8")
     assert "_run_in_threadpool(hint_bot.bid, auction)" in src
-    assert "use_bba_for_req" in src
-    assert "os.path.realpath(file_us) != os.path.realpath(req_models.bba_our_cc)" in src
+    assert "cc_registry.apply_convention_cards(" in src
 
