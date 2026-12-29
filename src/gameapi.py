@@ -1648,12 +1648,21 @@ def cuebid():
     print(f'Request took {(time.time() - t_start):0.2f} seconds')       
     return json.dumps(result),200
 
+def _bba_available(req_models):
+    return bool(
+        getattr(req_models, "use_bba", False)
+        or getattr(req_models, "consult_bba", False)
+        or getattr(req_models, "use_bba_rollout", False)
+        or getattr(req_models, "use_bba_to_count_aces", False)
+    )
+
+
 @app.route('/explain')
 def explain():
     t_start = time.time()
     req_models = request_models(request.args.get("tournament"))
-    if not req_models.use_bba:
-        return json.dumps({"explanation": "Bid explanation requires BBA module (use_bba = True in config)", "Alert": False}), 200
+    if not _bba_available(req_models):
+        return json.dumps({"explanation": "Bid explanation requires BBA module (enable BBA in config)", "Alert": False}), 200
     from bba.BBA import BBABotBid
     # First we extract the hands and seat
     seat = request.args.get("seat")
@@ -1689,8 +1698,8 @@ def explain():
 def explain_auction():
     t_start = time.time()
     req_models = request_models(request.args.get("tournament"))
-    if not req_models.use_bba:
-        return json.dumps({"explanation": "Auction explanation requires BBA module (use_bba = True in config)", "Alert": False}), 200
+    if not _bba_available(req_models):
+        return json.dumps({"explanation": "Auction explanation requires BBA module (enable BBA in config)", "Alert": False}), 200
     from bba.BBA import BBABotBid
     # First we extract the hands and seat
     seat = request.args.get("seat")
