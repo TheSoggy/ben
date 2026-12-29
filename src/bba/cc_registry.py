@@ -21,6 +21,7 @@ that system.
 """
 
 import os
+from os_lock import new_os_lock
 
 # key -> filename under BBA/CC/. One per BBA system type; see the module docstring
 # for why the rest of the directory is not here. Keys cross the wire, so they are
@@ -40,6 +41,20 @@ CARDS = {
     # System type 3 — Precision, in its Meckwell flavour.
     "precision": "Meckwell.bbsa",
 }
+
+# Per-system native ONNX (bidder, bidinfo) paths relative to base_path().
+# Enables botbid24 simulation and system-matched cardplay/lead sampling for every
+# served convention card, lazily loaded per worker on first request.
+SYSTEM_MODELS = {
+    "gib_bbo": ("models/onnx_v2/bidder.onnx", "models/onnx_v2/bidinfo.onnx"),
+    "sayc": ("models/onnx_v2/sayc_bidder.onnx", "models/onnx_v2/sayc_bidinfo.onnx"),
+    "acol": ("models/onnx_v2/acol_bidder.onnx", "models/onnx_v2/acol_bidinfo.onnx"),
+    "polish_club": ("models/onnx_v2/polish_club_bidder.onnx", "models/onnx_v2/polish_club_bidinfo.onnx"),
+    "precision": ("models/onnx_v2/precision_bidder.onnx", "models/onnx_v2/precision_bidinfo.onnx"),
+}
+
+_SYSTEM_MODEL_CACHE = {}
+_SYSTEM_MODEL_LOCK = new_os_lock()
 
 
 def base_path():
@@ -81,6 +96,80 @@ def resolve(key, fallback):
         return fallback
 
     return path_for(key) or fallback
+
+
+def slug_for_path(path):
+    """Reverse-resolve a `.bbsa` file path (handling symlinks like Docker `/BBA`) to its slug."""
+    if not path:
+        return None
+    target = os.path.realpath(path)
+    for key in CARDS:
+        card_path = path_for(key)
+        if card_path and os.path.realpath(card_path) == target:
+            return key
+    return None
+
+
+def get_system_models(slug, default_models=None):
+    """Return `(bidder_model, binfo_model)` ONNX wrappers for `slug`, or `None` if unavailable.
+
+    `gib_bbo` reuses `default_models` directly with zero extra memory; other
+    served systems load lazily on first request via `nn.onnx_config.create_session`
+    and are cached per worker behind an OS lock.
+    """
+    if not slug or slug not in SYSTEM_MODELS:
+        return None
+    if slug == "gib_bbo" and default_models is not None:
+        return default_models.bidder_model, default_models.binfo_model
+
+    with _SYSTEM_MODEL_LOCK:
+        cached = _SYSTEM_MODEL_CACHE.get(slug)
+        if cached is not None:
+            return cached
+
+        bidder_rel, binfo_rel = SYSTEM_MODELS[slug]
+        bidder_path = os.path.join(base_path(), bidder_rel)
+        binfo_path = os.path.join(base_path(), binfo_rel)
+        if not (os.path.isfile(bidder_path) and os.path.isfile(binfo_path)):
+            return None
+
+        from nn.bidder_onnx import Bidder
+        from nn.bid_info_onnx import BidInfo
+
+        pair = (
+            Bidder(f"{slug}_bidder", bidder_path, alert_supported=False),
+            BidInfo(binfo_path),
+        )
+        _SYSTEM_MODEL_CACHE[slug] = pair
+        return pair
+
+
+def apply_convention_cards(req_models, file_us_arg, file_them_arg):
+    """Bind per-request convention cards and matching ONNX bidder/bidinfo onto `req_models`.
+
+    Returns `(use_bba_for_req, file_us, file_them)`. Mutates only the per-request
+    shallow copy `req_models`, never the worker's shared base `models`.
+    """
+    default_our = req_models.bba_our_cc
+    default_their = req_models.bba_their_cc
+    file_us = resolve(file_us_arg, default_our)
+    file_them = resolve(file_them_arg, default_their)
+    req_models.bba_our_cc = file_us
+    req_models.bba_their_cc = file_them
+
+    us_slug = slug_for_path(file_us)
+    them_slug = slug_for_path(file_them)
+    us_pair = get_system_models(us_slug, req_models) if us_slug else None
+    them_pair = get_system_models(them_slug, req_models) if them_slug else None
+
+    if us_pair is not None and them_pair is not None:
+        req_models.bidder_model = us_pair[0]
+        req_models.binfo_model = us_pair[1]
+        req_models.opponent_model = them_pair[0]
+        return bool(req_models.use_bba), file_us, file_them
+
+    # Unknown or un-modelled card: fall back to pure BBA
+    return True, file_us, file_them
 
 
 def verify_all():

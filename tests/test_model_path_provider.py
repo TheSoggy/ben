@@ -135,14 +135,25 @@ def test_the_sweep_runs_again_in_a_forked_child(temp_base, models):
     orphan = temp_base / f"isolated_bidder_keras_{dead.pid}_abcd_fgh"
     orphan.mkdir()
 
-    IsolatedModelPathProvider._swept_pid = os.getpid()  # as if the parent swept
-    child = os.fork()
-    if child == 0:
-        try:
-            IsolatedModelPathProvider(base_temp_storage_path=str(temp_base))
-        finally:
-            os._exit(0)
-    os.waitpid(child, 0)
+    # Run the fork inside a fresh single-threaded child process so we never
+    # call os.fork() from the multi-threaded pytest process (ONNX Runtime /
+    # bsolver threads trigger Python 3.12+ multi-threaded fork DeprecationWarning).
+    script = f"""
+import os, sys
+sys.path.insert(0, {str(Path(__file__).resolve().parent.parent / "src")!r})
+from nn.model_path_provider import IsolatedModelPathProvider
+
+IsolatedModelPathProvider._swept_pid = os.getpid()
+child = os.fork()
+if child == 0:
+    try:
+        IsolatedModelPathProvider(base_temp_storage_path={str(temp_base)!r})
+    finally:
+        os._exit(0)
+_, status = os.waitpid(child, 0)
+assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0
+"""
+    subprocess.run([sys.executable, "-c", script], check=True)
 
     assert not orphan.exists()
 

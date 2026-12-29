@@ -1209,16 +1209,8 @@ def bid():
             print("Seat: ",seat)
             print("Auction: ",auction)
         from bba import cc_registry
-        file_us = cc_registry.resolve(request.args.get("file_us"), req_models.bba_our_cc)
-        file_them = cc_registry.resolve(request.args.get("file_them"), req_models.bba_their_cc)
-        # Use realpath (not abspath): inside Docker `/BBA` is a symlink to `/app/BBA`,
-        # so `cc_registry.resolve("gib_bbo")` (`../BBA/CC/GIB-BBO.bbsa`) and
-        # `req_models.bba_our_cc` (`BBA/CC/GIB-BBO.bbsa`) have different abspaths
-        # despite referring to the exact same file.
-        use_bba_for_req = (
-            req_models.use_bba
-            or os.path.realpath(file_us) != os.path.realpath(req_models.bba_our_cc)
-            or os.path.realpath(file_them) != os.path.realpath(req_models.bba_their_cc)
+        use_bba_for_req, file_us, file_them = cc_registry.apply_convention_cards(
+            req_models, request.args.get("file_us"), request.args.get("file_them")
         )
         if use_bba_for_req:
             from bba.BBA import BBABotBid
@@ -1277,6 +1269,11 @@ def lead():
     try:
         t_start = time.time()
         req_models = request_models(request.args.get("tournament"))
+        if request.args.get("file_us") or request.args.get("file_them"):
+            from bba import cc_registry
+            cc_registry.apply_convention_cards(
+                req_models, request.args.get("file_us"), request.args.get("file_them")
+            )
         req_sampler = sampler.for_request()
         mp = req_models.matchpoint
         if request.args.get("dealno"):
@@ -1356,6 +1353,11 @@ def play():
     try:
         t_start = time.time()
         req_models = request_models(request.args.get("tournament"))
+        if request.args.get("file_us") or request.args.get("file_them"):
+            from bba import cc_registry
+            cc_registry.apply_convention_cards(
+                req_models, request.args.get("file_us"), request.args.get("file_them")
+            )
         req_sampler = sampler.for_request()
         mp = req_models.matchpoint
         if request.args.get("dealno"):
