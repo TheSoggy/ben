@@ -96,6 +96,13 @@ assert models.low_quality_nn_factor == 0.0
 assert models.drop_contradicting_late_layouts is True
 assert models.lose_trick_early_from_trick == 9
 assert models.suitc_fix_dummy_swap is False
+assert models.use_bba is False
+assert models.eval_opening_bid is False
+assert models.check_final_contract is False
+assert models.no_search_threshold == 0.85
+assert models.cardbot is not None
+assert models.cardbot_use_declaring is True
+assert models.cardbot_use_defending is True
 print("OK")
 """
     proc = subprocess.run(
@@ -329,4 +336,30 @@ def test_gameapi_source_guards_absl_import():
     src = (REPO_ROOT / "src" / "gameapi.py").read_text(encoding="utf-8")
     assert "try:\n    import absl.logging" in src
     assert "except ImportError:" in src
+
+
+def test_mp_scoring_preserves_sub_percent_precision():
+    """MP percentages keep 2 decimal places instead of integer-rounding close plays."""
+    import calculate
+
+    # Card A beats Card B on 50.4% of probability mass -> must strictly outrank B
+    dd = {1: [10, 9], 2: [9, 10]}
+    probs = [0.504, 0.496]
+    scores = calculate.calculate_mp_score_probability(dd, probs)
+    assert scores[1] > scores[2]
+    assert scores[1] == 50.4
+    assert scores[2] == 49.6
+
+    # Equal-weight MP score preserves 2 decimals on 3-way splits
+    eq_scores = calculate.calculate_mp_score({1: [10, 10, 9], 2: [9, 9, 10]})
+    assert eq_scores[1] == 66.67
+    assert eq_scores[2] == 33.33
+
+
+def test_gameapi_bid_offloads_botbid_and_falls_back_on_custom_cc():
+    """Simulated BotBid calls run via _run_in_threadpool; custom CCs fall back to BBA using realpath."""
+    src = (REPO_ROOT / "src" / "gameapi.py").read_text(encoding="utf-8")
+    assert "_run_in_threadpool(hint_bot.bid, auction)" in src
+    assert "use_bba_for_req" in src
+    assert "os.path.realpath(file_us) != os.path.realpath(req_models.bba_our_cc)" in src
 

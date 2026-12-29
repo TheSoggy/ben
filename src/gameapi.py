@@ -709,7 +709,12 @@ ModelTimer.enabled = True
 # process (before fork when preload_app = True), so a missing or malformed card
 # is an immediate boot failure rather than a 500 at play time. Pure-Python file
 # parsing — loads no native libs and spawns no threads.
-if configuration.getboolean('models', 'use_bba', fallback=False):
+if (
+    configuration.getboolean('models', 'use_bba', fallback=False)
+    or configuration.getboolean('models', 'consult_bba', fallback=False)
+    or configuration.getboolean('models', 'use_bba_rollout', fallback=False)
+    or configuration.getboolean('models', 'use_bba_to_count_aces', fallback=False)
+):
     from bba import cc_registry
     cc_registry.verify_all()
     print(f"Convention cards: {', '.join(cc_registry.keys())}")
@@ -826,6 +831,16 @@ def init_worker_runtime():
             print(f"ACE init failed: {e} — disabling ACE, falling back to PIMC/NN")
             models.ace_use_declaring = False
             models.ace_use_defending = False
+
+    if getattr(models, 'cardbot', None) is not None:
+        cb_cfg = models.cardbot.cfg
+        sides = [s for s in ('declaring', 'defending', 'lead') if getattr(models, f'cardbot_use_{s}', False)]
+        print(
+            f"Cardbot enabled. Sides={','.join(sides) or 'none'} "
+            f"worlds={cb_cfg.worlds} pool={cb_cfg.pool} "
+            f"play_w=(decl={cb_cfg.effective_play_weight(True)},def={cb_cfg.effective_play_weight(False)}) "
+            f"lead_w=(decl={cb_cfg.effective_lead_weight(True)},def={cb_cfg.effective_lead_weight(False)})"
+        )
 
     from ddsolver.ddssolver import DDSSolver
     env_dds_threads = os.environ.get("BEN_DDS_MAX_THREADS")
@@ -1193,23 +1208,33 @@ def bid():
             print("Dealer: ",dealer)
             print("Seat: ",seat)
             print("Auction: ",auction)
-        if req_models.use_bba:
+        from bba import cc_registry
+        file_us = cc_registry.resolve(request.args.get("file_us"), req_models.bba_our_cc)
+        file_them = cc_registry.resolve(request.args.get("file_them"), req_models.bba_their_cc)
+        # Use realpath (not abspath): inside Docker `/BBA` is a symlink to `/app/BBA`,
+        # so `cc_registry.resolve("gib_bbo")` (`../BBA/CC/GIB-BBO.bbsa`) and
+        # `req_models.bba_our_cc` (`BBA/CC/GIB-BBO.bbsa`) have different abspaths
+        # despite referring to the exact same file.
+        use_bba_for_req = (
+            req_models.use_bba
+            or os.path.realpath(file_us) != os.path.realpath(req_models.bba_our_cc)
+            or os.path.realpath(file_them) != os.path.realpath(req_models.bba_their_cc)
+        )
+        if use_bba_for_req:
             from bba.BBA import BBABotBid
-            from bba import cc_registry
             # Local variables, never written back onto `models`: this is
             # per-request and `models` is shared by every request the worker is
             # serving.
-            file_us = cc_registry.resolve(request.args.get("file_us"), req_models.bba_our_cc)
-            file_them = cc_registry.resolve(request.args.get("file_them"), req_models.bba_their_cc)
             hint_bot = BBABotBid(file_us, file_them, position_i, hand, vuln, dealer_i, mp, verbose)
             explanations = None
+            with lock_timed(model_lock_bid, "bid"):
+                bid = hint_bot.bid(auction)
         else:
-
             hint_bot = BotBid(vuln, hand, req_models, req_sampler, position_i, dealer_i, dds, False, verbose)
             explanations, bba_controlled, preempted = hint_bot.explain_auction(auction)
             hint_bot.bba_is_controlling = bba_controlled
-        with lock_timed(model_lock_bid, "bid"):
-            bid = hint_bot.bid(auction)
+            with lock_timed(model_lock_bid, "bid"):
+                bid = _run_in_threadpool(hint_bot.bid, auction)
 
         result = bid.to_dict()
         if not details:
@@ -1223,7 +1248,7 @@ def bid():
         # Add explanation for the recommended bid
         try:
             auction_with_bid = auction + [bid.bid]
-            if req_models.use_bba:
+            if use_bba_for_req:
                 explanation, alert = hint_bot.explain_last_bid(auction_with_bid)
             else:
                 explanation, alert = hint_bot.bbabot.explain_last_bid(auction_with_bid)

@@ -42,9 +42,9 @@ def calculate_mp_score_probability( data, probabilities_list):
     max_mp_score = 2 * num_plays * (num_arrays - 1)
     #print(max_mp_score, scores)
     #print(probabilities_list)
-    # Translate the scores to percentages
+    # Translate the scores to percentages (2 decimals so sub-1% MP edges survive sorting)
     for key in scores:
-        scores[key] = round(100 * (scores[key] + max_mp_score / 2) / max_mp_score)
+        scores[key] = round(100 * (scores[key] + max_mp_score / 2) / max_mp_score, 2)
     return scores
 
 def calculate_mp_score( data):
@@ -74,9 +74,9 @@ def calculate_mp_score( data):
                         scores[keys[i]] -= 1
     max_mp_score = 2 * num_plays * (num_arrays - 1)
     # print(max_mp_score, scores)
-    # Translate the scores to percentages
+    # Translate the scores to percentages (2 decimals so sub-1% MP edges survive sorting)
     for key in scores:
-        scores[key] = round(100 * (scores[key] + max_mp_score / 2) / max_mp_score)
+        scores[key] = round(100 * (scores[key] + max_mp_score / 2) / max_mp_score, 2)
     return scores
 
 def calculate_imp_score_probability( data, probabilities_list):

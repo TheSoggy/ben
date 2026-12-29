@@ -89,6 +89,7 @@ ADD src/bba /app/bba/
 ADD src/pimc /app/pimc/
 ADD src/suitc /app/suitc/
 ADD src/openinglead /app/openinglead/
+ADD src/cardbot /app/cardbot/
 ADD start_ben_all.sh /app/
 
 # BBA imports from "src.objects" — create symlink so /app/src -> /app
