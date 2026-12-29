@@ -1426,7 +1426,7 @@ class CardPlayer:
                     expected_tricks_dd=round(e_tricks + adjust_card,3),
                     p_make_contract=e_make,
                     **({
-                        "expected_score_mp": round(e_score + 20 * suit_adjust[card52 // 13],0)
+                        "expected_score_mp": round(e_score + 20 * suit_adjust[card52 // 13], 2)
                     } if self.models.matchpoint and self.models.use_real_imp_or_mp else
                     {
                         "expected_score_imp": round(e_score + adjust_card,2)

@@ -234,7 +234,13 @@ def test_per_request_matchpoint_does_not_mutate_shared_models() -> None:
 
 def test_new_configs_parse_correctly() -> None:
     base_cfg = ben_conf.load(str(REPO_ROOT / "src/config/bridgearena_api_onnx_v2.conf"))
-    assert not base_cfg.has_section("cardbot")
+    assert base_cfg.has_section("cardbot")
+    assert base_cfg.getboolean("cardbot", "cardbot_use_declaring") is True
+    assert base_cfg.getboolean("cardbot", "cardbot_use_defending") is True
+    assert base_cfg.getboolean("cardbot", "cardbot_use_lead") is False
+    assert base_cfg.getint("cardbot", "worlds") == 50
+    assert base_cfg.getboolean("models", "use_bba") is False
+    assert base_cfg.getint("sampling", "sample_hands_auction") == 24
 
     decl_cfg = ben_conf.load(str(REPO_ROOT / "src/config/bridgearena_api_onnx_v2_cb_decl.conf"))
     assert decl_cfg.getboolean("cardbot", "cardbot_use_declaring") is True
