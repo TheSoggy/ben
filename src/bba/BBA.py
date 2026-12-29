@@ -333,7 +333,6 @@ class BBABotBid:
             "4N": "Blackwood",
             "5N": "King ask",
             "4C": "Gerber",
-            "5C": "King ask",
             "4S": "Exclusion",
             "5C": "Exclusion",
             "5D": "Exclusion",            
@@ -383,7 +382,9 @@ class BBABotBid:
         if self.players[position] is not None:
             return
         player = self._epbot_cls()
-        if position % 2 == 0:  # N (0) and S (2)
+        # Our card belongs to our side (self.position's partnership) and their card to
+        # the opponents, for all four players, so opponents bid with their own card in bid_hand.
+        if self.position % 2 == 0:  # N (0) and S (2)
             we = self.C_NS
             they = self.C_WE
         else:  # E (1) and W (3)
@@ -976,28 +977,24 @@ class BBABotBid:
 
     def bid_hand(self, auction, deal):
         self._ensure_all_players()
-        # To get deterministic result the hand is always North
-        position = 0
-        dealer = ((self.dealer - self.position) + 4) % 4 
+        # deal must list our own hand first, then LHO, partner and RHO
+        # (as botbidder.translate_hands does) - not North first.
+        # Each hand is given to the player at its real seat, so the real dealer,
+        # vulnerability and each player's own convention card apply, as in bid()
+        vuln = self.bba_vul(self.vuln_nsew)
 
-        hands = deal.split(":")[1].split(' ') 
+        hands = deal.split(":")[1].split(' ')
         bba_auction = auction.copy()
-        bba_hand = []
         for i in range(4):
+            seat = (i + self.position) % 4
             hand_str = hands[i].split('.')
-            bba_hand.append(hand_str.copy())
             hand_str.reverse()
-            if self.position % 2 == 0:  # N (0) and S (2)
-                bba_vuln = self.bba_vul([self.vuln_wethey[0], self.vuln_wethey[1]])
-            else:
-                bba_vuln = self.bba_vul([self.vuln_wethey[1], self.vuln_wethey[0]])
-            # The deal we get is always our hand first
-            # First bid is opponent so we switch vulnerability
-            self.players[i].new_hand(i, _str_array(hand_str), dealer, bba_vuln)
+            self.players[seat].new_hand(seat, _str_array(hand_str), self.dealer, vuln)
 
         # Update bidding until now
         passes = 0
-        position = dealer
+        bid_made = False
+        position = self.dealer
         for k in range(len(auction)):
             bidid = bidding.BID2ID[auction[k]]
             if bidid < 2:
@@ -1006,18 +1003,19 @@ class BBABotBid:
                 bidid = bidid - 2
 
             for i in range(4):
-                self.players[(i) % 4].set_bid(position % 4, bidid)
+                self.players[i].set_bid(position % 4, bidid)
             if bidid == 0:
                 passes += 1
             else:
                 passes = 0
+                bid_made = True
             position += 1
-        
-        # Now bid the hand to the end
-        # Always LHO" to start
-        position = 1
+
+        # Now bid the hand to the end, starting with the player after the last call.
+        # Three passes end the auction after a bid, four passes when nobody has bid.
+        position = position % 4
         calls_made = sum(1 for bid in auction if bidding.BID2ID[bid] >= 2)
-        while passes < 3:
+        while passes < 3 or (not bid_made and passes < 4):
 
             if calls_made >= self.EPBOT_MAX_CALLS:
                 bba_auction = self.close_long_auction(bba_auction)
@@ -1031,6 +1029,7 @@ class BBABotBid:
                 passes += 1
             else:
                 passes = 0
+                bid_made = True
             if new_bid < 5:
                 new_bid += 2
             bba_auction.append(bidding.ID2BID[new_bid])

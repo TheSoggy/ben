@@ -67,6 +67,7 @@ def test_apply_convention_cards_isolates_per_request_and_supports_asymmetric_tab
     assert req.opponent_model is not base.opponent_model
     assert req.bidder_model is not req.opponent_model
     assert req.binfo_model is not base.binfo_model
+    assert req.opponent_binfo_model is not req.binfo_model
     # Base shared models object untouched
     assert base.bidder_model is gib_bidder
     assert base.opponent_model is gib_bidder

@@ -166,6 +166,7 @@ def apply_convention_cards(req_models, file_us_arg, file_them_arg):
         req_models.bidder_model = us_pair[0]
         req_models.binfo_model = us_pair[1]
         req_models.opponent_model = them_pair[0]
+        req_models.opponent_binfo_model = them_pair[1]
         return bool(req_models.use_bba), file_us, file_them
 
     # Unknown or un-modelled card: fall back to pure BBA

@@ -676,6 +676,14 @@ class Models:
 
         rp, rk = _resolve(os.path.join(base_path, conf['bidding']['info']))
         binfo_model = BidInfo(rp, cache_key=rk)
+        opponent_info = conf.get('bidding', 'opponent_info', fallback=None)
+        if not opponent_info:
+            opponent_binfo_model = None
+        elif os.path.normcase(os.path.normpath(opponent_info)) == os.path.normcase(os.path.normpath(conf['bidding']['info'])):
+            opponent_binfo_model = binfo_model
+        else:
+            rp, rk = _resolve(os.path.join(base_path, opponent_info))
+            opponent_binfo_model = BidInfo(rp, cache_key=rk)
         if verbose:
             print(f"Loaded contract and bidding info models")
 
@@ -858,6 +866,9 @@ class Models:
         result.drop_contradicting_late_layouts = conf.getboolean('cardplay', 'drop_contradicting_late_layouts', fallback=False)
         result.lose_trick_early_from_trick = conf.getint('cardplay', 'lose_trick_early_from_trick', fallback=0)
         result.suitc_fix_dummy_swap = conf.getboolean('cardplay', 'suitc_fix_dummy_swap', fallback=False)
+        result.opponent_binfo_model = opponent_binfo_model
+        result.min_samples_for_rescue = conf.getint('bidding', 'min_samples_for_rescue', fallback=15)
+        result.save_invalid_continuations = conf.getboolean('models', 'save_invalid_continuations', fallback=False)
 
         # Cardbot (bridge-bot / cardbot-framework): pure-ONNX card-play backend, OFF by default.
         # Only constructed here inside Models.from_conf() (post-fork in init_worker_runtime()).

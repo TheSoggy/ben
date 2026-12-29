@@ -8,6 +8,25 @@ _BINFO_SINGLE_CACHE_MAX = 2048
 _BINFO_SINGLE_LOCK = new_os_lock()
 
 
+def _predict_binfo_merged(A, models):
+    """Predict HCP/shape for LHO, partner, and RHO from auction matrix A.
+
+    When opponents play a different system and `models.opponent_binfo_model` is
+    present, LHO (index 0) and RHO (index 2) come from `opponent_binfo_model`
+    while partner (index 1) comes from `models.binfo_model`.
+    """
+    p_hcp, p_shp = models.binfo_model.pred_fun(A)
+    opp_binfo = getattr(models, 'opponent_binfo_model', None)
+    if opp_binfo is not None and opp_binfo is not models.binfo_model:
+        o_hcp, o_shp = opp_binfo.pred_fun(A)
+        p_hcp = np.array(p_hcp, copy=True)
+        p_shp = np.array(p_shp, copy=True)
+        p_hcp[..., [0, 2]] = o_hcp[..., [0, 2]]
+        p_shp[..., 0:4] = o_shp[..., 0:4]
+        p_shp[..., 8:12] = o_shp[..., 8:12]
+    return p_hcp, p_shp
+
+
 def predict_binfo_single_cached(n_steps, auction, nesw_i, hand, vuln, models):
     """Exact LRU-cached single-hand binfo_model prediction.
 
@@ -17,12 +36,13 @@ def predict_binfo_single_cached(n_steps, auction, nesw_i, hand, vuln, models):
     hand_arr = np.asarray(hand)
     if hand_arr.shape[0] != 1:
         A = get_auction_binary_sampling(n_steps, auction, nesw_i, hand_arr, vuln, models, models.n_cards_bidding)
-        p_hcp, p_shp = models.binfo_model.pred_fun(A)
+        p_hcp, p_shp = _predict_binfo_merged(A, models)
         return (
             p_hcp.reshape((-1, n_steps, 3))[:, -1, :],
             p_shp.reshape((-1, n_steps, 12))[:, -1, :],
         )
 
+    opp_binfo = getattr(models, 'opponent_binfo_model', None)
     hand_bytes = np.ascontiguousarray(hand_arr, dtype=np.int8).tobytes()
     key = (
         n_steps,
@@ -36,6 +56,7 @@ def predict_binfo_single_cached(n_steps, auction, nesw_i, hand, vuln, models):
         models.ew,
         models.n_cards_bidding,
         id(models.binfo_model),
+        id(opp_binfo) if opp_binfo is not None else 0,
     )
     with _BINFO_SINGLE_LOCK:
         cached = _BINFO_SINGLE_CACHE.get(key)
@@ -44,7 +65,7 @@ def predict_binfo_single_cached(n_steps, auction, nesw_i, hand, vuln, models):
             return cached[0].copy(), cached[1].copy()
 
     A = get_auction_binary_sampling(n_steps, auction, nesw_i, hand_arr, vuln, models, models.n_cards_bidding)
-    p_hcp, p_shp = models.binfo_model.pred_fun(A)
+    p_hcp, p_shp = _predict_binfo_merged(A, models)
     p_hcp_last = p_hcp.reshape((-1, n_steps, 3))[:, -1, :].copy()
     p_shp_last = p_shp.reshape((-1, n_steps, 12))[:, -1, :].copy()
 
