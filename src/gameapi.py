@@ -2190,9 +2190,8 @@ def autoplay():
             # Start with PAD_START tokens for positions before dealer
             auction = ['PAD_START'] * dealer_i
             current_bidder = dealer_i
-            pass_count = 0
 
-            while True:
+            while not bidding.auction_over(auction):
                 hand = hands[current_bidder]
                 vuln = [vuln_ns, vuln_ew]
 
@@ -2234,17 +2233,6 @@ def autoplay():
                     "explanation": explanation or "",
                     "alert": alert
                 })
-
-                # Check for auction end
-                if bid == 'PASS':
-                    pass_count += 1
-                else:
-                    pass_count = 0
-
-                if pass_count >= 3 and len(auction) >= 4:
-                    break
-                if len(auction) == 4 and all(b == 'PASS' for b in auction):
-                    break
 
                 current_bidder = (current_bidder + 1) % 4
 
