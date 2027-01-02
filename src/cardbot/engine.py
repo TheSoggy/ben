@@ -362,8 +362,10 @@ class CardbotEngine:
         """Compute (and LRU-cache) the 15-float BEN bidinfo vector [p_hcp(3), p_shp(12)] for `seat_nesw`."""
         if models.binfo_model is None or not auction:
             return None
+        opp_binfo = getattr(models, "opponent_binfo_model", None)
         key = (
             id(models.binfo_model),
+            id(opp_binfo) if opp_binfo is not None else 0,
             tuple(auction),
             tuple(bool(v) for v in vuln),
             seat_nesw,
@@ -383,7 +385,7 @@ class CardbotEngine:
             return None
         hand_b = _masks_to_ben_hands([initial_own_mask], models.n_cards_bidding)
         A = binary.get_auction_binary_sampling(n_steps, auction, seat_nesw, hand_b, vuln, models, models.n_cards_bidding)
-        p_hcp, p_shp = models.binfo_model.pred_fun(A)
+        p_hcp, p_shp = binary._predict_binfo_merged(A, models)
         hcp = np.asarray(p_hcp, dtype=np.float32).reshape(-1, n_steps, 3)[0, -1, :]
         shp = np.asarray(p_shp, dtype=np.float32).reshape(-1, n_steps, 12)[0, -1, :]
         out = np.concatenate([hcp, shp], axis=0).astype(np.float32)
@@ -530,6 +532,7 @@ class CardbotEngine:
         vuln: list[bool],
         models: Any,
         sampler: Any,
+        leader_is_partner: bool = True,
     ) -> np.ndarray | None:
         """Score each world's initial LHO hand against the actual opening lead using BEN's lead NN."""
         if not worlds or not auction or sampler is None or not hasattr(sampler, "get_opening_lead_scores_nn"):
@@ -544,7 +547,9 @@ class CardbotEngine:
         lho_hands = _masks_to_ben_hands(init_masks, n_cards_play)
         lead52 = cb_card_to_ben(opening_lead_cb)
         lead_c = deck52.card52to32(lead52) if n_cards_play == 32 else lead52
-        scores = sampler.get_opening_lead_scores_nn(auction, vuln, models, lho_hands, lead_c)
+        scores = sampler.get_opening_lead_scores_nn(
+            auction, vuln, models, lho_hands, lead_c, leader_is_partner=leader_is_partner
+        )
         return np.asarray(scores, dtype=np.float64)
 
     @staticmethod
@@ -967,6 +972,7 @@ class CardbotEngine:
                 vuln=vuln,
                 models=models,
                 sampler=sampler,
+                leader_is_partner=not seat_is_decl,
             )
             if lead_scores is not None:
                 ll_tot = ll_tot + eff_lead_weight * np.log(np.maximum(lead_scores, self.cfg.lead_floor))

@@ -8,17 +8,27 @@ _BINFO_SINGLE_CACHE_MAX = 2048
 _BINFO_SINGLE_LOCK = new_os_lock()
 
 
-def _predict_binfo_merged(A, models):
+def _predict_binfo_merged(A, models, swap_sides=False):
     """Predict HCP/shape for LHO, partner, and RHO from auction matrix A.
 
     When opponents play a different system and `models.opponent_binfo_model` is
     present, LHO (index 0) and RHO (index 2) come from `opponent_binfo_model`
     while partner (index 1) comes from `models.binfo_model`.
+
+    When `swap_sides=True` (evaluating from an opponent seat's perspective, such
+    as declarer scoring LHO's opening lead), the two models swap roles: that
+    seat's partner (index 1) uses `opponent_binfo_model` and its LHO/RHO
+    (indices 0, 2) use `models.binfo_model`.
     """
-    p_hcp, p_shp = models.binfo_model.pred_fun(A)
     opp_binfo = getattr(models, 'opponent_binfo_model', None)
-    if opp_binfo is not None and opp_binfo is not models.binfo_model:
-        o_hcp, o_shp = opp_binfo.pred_fun(A)
+    if swap_sides and opp_binfo is not None and opp_binfo is not models.binfo_model:
+        own_binfo, other_binfo = opp_binfo, models.binfo_model
+    else:
+        own_binfo, other_binfo = models.binfo_model, opp_binfo
+
+    p_hcp, p_shp = own_binfo.pred_fun(A)
+    if other_binfo is not None and other_binfo is not own_binfo:
+        o_hcp, o_shp = other_binfo.pred_fun(A)
         p_hcp = np.array(p_hcp, copy=True)
         p_shp = np.array(p_shp, copy=True)
         p_hcp[..., [0, 2]] = o_hcp[..., [0, 2]]

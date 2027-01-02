@@ -1149,7 +1149,7 @@ class Sample:
                 
         return opening_lead_scores  
 
-    def get_opening_lead_scores_nn(self, auction, vuln, models, handsamples, opening_lead_card):
+    def get_opening_lead_scores_nn(self, auction, vuln, models, handsamples, opening_lead_card, leader_is_partner=True):
         assert(handsamples.shape[1] == models.n_cards_play)
         n_total = handsamples.shape[0]
         if n_total == 0:
@@ -1158,6 +1158,11 @@ class Sample:
         cards_in_suit = models.n_cards_play // 4
         contract = bidding.get_contract(auction)
         lead_model = models.lead_nt_model if (contract[1] == "N") else models.lead_suit_model
+        binfo_model = models.binfo_model
+        opp_binfo = getattr(models, 'opponent_binfo_model', None)
+        swap_sides = (not leader_is_partner) and (opp_binfo is not None) and (opp_binfo is not binfo_model)
+        eff_own_binfo = opp_binfo if swap_sides else binfo_model
+        eff_other_binfo = binfo_model if swap_sides else opp_binfo
 
         lead_ctx_key = (
             tuple(auction),
@@ -1171,7 +1176,8 @@ class Sample:
             models.ew,
             models.n_cards_bidding,
             models.n_cards_play,
-            id(models.binfo_model),
+            id(eff_own_binfo),
+            id(eff_other_binfo) if eff_other_binfo is not None else 0,
             id(lead_model),
         )
 
@@ -1227,8 +1233,6 @@ class Sample:
 
         b = np.zeros((n_miss, 15), dtype=np.float16)
         n_steps = binary.calculate_step_bidding_info(auction)
-        binfo_model = models.binfo_model
-        opp_binfo = getattr(models, 'opponent_binfo_model', None)
 
         if models.n_cards_play != models.n_cards_bidding:
             handbidding = binary.convert_hands(miss_hands, models.n_cards_play, models.n_cards_bidding)
@@ -1248,8 +1252,8 @@ class Sample:
             models.ew,
             models.n_cards_bidding,
             n_steps,
-            id(binfo_model),
-            id(opp_binfo) if opp_binfo is not None else 0,
+            id(eff_own_binfo),
+            id(eff_other_binfo) if eff_other_binfo is not None else 0,
         )
 
         with self._cache_lock:
@@ -1273,7 +1277,7 @@ class Sample:
 
         if b_miss_rows:
             A = binary.get_auction_binary_sampling(n_steps, auction, lead_index, handbidding[b_miss_rows], vuln, models, models.n_cards_bidding)
-            p_hcp, p_shp = binary._predict_binfo_merged(A, models)
+            p_hcp, p_shp = binary._predict_binfo_merged(A, models, swap_sides=swap_sides)
             b_computed = np.empty((len(b_miss_rows), 15), dtype=np.float16)
             b_computed[:, :3] = p_hcp.reshape((-1, n_steps, 3))[:, -1, :].reshape((-1, 3))
             b_computed[:, 3:] = p_shp.reshape((-1, n_steps, 12))[:, -1, :].reshape((-1, 12))
@@ -1928,7 +1932,10 @@ class Sample:
             lead_scores_nat = self.get_opening_lead_scores(auction, vuln, models, states[0][:, 0, :models.n_cards_play], opening_lead52, hidden_2_i == 3 )
             
             opening_lead = deck52.card52to32(opening_lead52)
-            lead_scores_unfiltered_nn = self.get_opening_lead_scores_nn(auction, vuln, models, states[0][:, 0, :models.n_cards_play], opening_lead)
+            lead_scores_unfiltered_nn = self.get_opening_lead_scores_nn(
+                auction, vuln, models, states[0][:, 0, :models.n_cards_play], opening_lead,
+                leader_is_partner=(hidden_2_i == 3),
+            )
 
             lead_scores_unfiltered = lead_scores_nat * lead_scores_unfiltered_nn
             

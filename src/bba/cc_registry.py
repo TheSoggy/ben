@@ -120,7 +120,17 @@ def get_system_models(slug, default_models=None):
     if not slug or slug not in SYSTEM_MODELS:
         return None
     if slug == "gib_bbo" and default_models is not None:
-        return default_models.bidder_model, default_models.binfo_model
+        bidder_rel, binfo_rel = SYSTEM_MODELS["gib_bbo"]
+        exp_bidder = os.path.realpath(os.path.join(base_path(), bidder_rel))
+        exp_binfo = os.path.realpath(os.path.join(base_path(), binfo_rel))
+        cur_bidder = getattr(default_models.bidder_model, "model_path", None)
+        cur_binfo = getattr(default_models.binfo_model, "model_path", None)
+        if (
+            cur_bidder and cur_binfo
+            and os.path.realpath(cur_bidder) == exp_bidder
+            and os.path.realpath(cur_binfo) == exp_binfo
+        ):
+            return default_models.bidder_model, default_models.binfo_model
 
     with _SYSTEM_MODEL_LOCK:
         cached = _SYSTEM_MODEL_CACHE.get(slug)
