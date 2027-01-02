@@ -99,7 +99,7 @@ assert models.suitc_fix_dummy_swap is False
 assert models.use_bba is False
 assert models.eval_opening_bid is False
 assert models.check_final_contract is False
-assert models.no_search_threshold == 0.85
+assert models.no_search_threshold == 0.95
 assert models.cardbot is not None
 assert models.cardbot_use_declaring is True
 assert models.cardbot_use_defending is True
